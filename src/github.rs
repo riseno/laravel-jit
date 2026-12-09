@@ -1,0 +1,677 @@
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use laravel::config::Section;
+use laravel::http::Method;
+use laravel::http::client::{self, PendingRequest};
+use laravel::time::Timestamp;
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::http::{self, Tokens};
+use crate::{
+    Error, Invitation, Invitee, Member, Operation, Permission, Provider, Receipt, RepoAccess,
+    Result, Subject, Team, TeamRole, TeamSpec,
+};
+
+const NAME: &str = "github";
+
+/// The REST API version the provider speaks.
+const API_VERSION: &str = "2026-03-10";
+
+/// The GitHub provider's settings, read from the environment. Set a token, or a GitHub App.
+#[derive(Clone, Section)]
+pub struct GitHubConfig {
+    /// The REST API, read from `GITHUB_API_URL`: `https://HOST/api/v3` for GitHub Enterprise
+    /// Server.
+    #[env("GITHUB_API_URL", default = "https://api.github.com")]
+    pub url: String,
+    /// A fine-grained or classic personal access token, read from `GITHUB_TOKEN`.
+    #[env("GITHUB_TOKEN")]
+    pub token: Option<String>,
+    /// The GitHub App's ID or client ID, read from `GITHUB_APP_ID`.
+    #[env("GITHUB_APP_ID")]
+    pub app_id: Option<String>,
+    /// The App's private key, read from `GITHUB_APP_PRIVATE_KEY`: the PEM itself, with real or
+    /// `\n` line breaks, or the path of the `.pem` file.
+    #[env("GITHUB_APP_PRIVATE_KEY")]
+    pub app_private_key: Option<String>,
+    /// The App's installation, read from `GITHUB_APP_INSTALLATION_ID`. Without it, each
+    /// organization's installation is looked up.
+    #[env("GITHUB_APP_INSTALLATION_ID")]
+    pub app_installation_id: Option<String>,
+}
+
+/// GitHub's REST API, as a token or a GitHub App's installations.
+///
+/// An organization is a GitHub organization, a team is one of its teams by slug, and a user is a
+/// login. A GitHub App signs a JSON Web Token with its private key and trades it for an
+/// installation token per organization, kept until a minute before it expires.
+pub struct GitHub {
+    url: String,
+    auth: Auth,
+    tokens: Tokens,
+}
+
+enum Auth {
+    Missing,
+    Invalid(String),
+    Token(String),
+    App {
+        id: String,
+        key: Box<RsaKeyPair>,
+        installation: Option<String>,
+    },
+}
+
+impl GitHub {
+    /// The operations GitHub supports: all of them.
+    pub const CAPABILITIES: &[Operation] = &Operation::ALL;
+
+    /// The provider the configuration describes. An App takes precedence over a token.
+    #[must_use]
+    pub fn new(config: &GitHubConfig) -> Self {
+        let auth = match (
+            http::filled(&config.app_id),
+            http::filled(&config.app_private_key),
+            http::filled(&config.token),
+        ) {
+            (Some(id), Some(key), _) => match private_key(&key) {
+                Ok(key) => Auth::App {
+                    id,
+                    key: Box::new(key),
+                    installation: http::filled(&config.app_installation_id),
+                },
+                Err(message) => Auth::Invalid(message),
+            },
+            (_, _, Some(token)) => Auth::Token(token),
+            _ => Auth::Missing,
+        };
+
+        Self {
+            url: config.url.trim_end_matches('/').to_owned(),
+            auth,
+            tokens: Tokens::default(),
+        }
+    }
+
+    /// GitHub's native permission for a shared one: `pull`, `triage`, `push`, `maintain` or
+    /// `admin`, or a native one as it's written, such as `moderate` or a custom role.
+    #[must_use]
+    pub fn to_native(permission: &Permission) -> String {
+        match permission {
+            Permission::Read => "pull".to_owned(),
+            Permission::Triage => "triage".to_owned(),
+            Permission::Write => "push".to_owned(),
+            Permission::Maintain => "maintain".to_owned(),
+            Permission::Admin => "admin".to_owned(),
+            Permission::Native(role) => role.clone(),
+        }
+    }
+
+    /// The shared permission for a role GitHub reports, by its new or its old name.
+    #[must_use]
+    pub fn from_native(role: &str) -> Permission {
+        match role {
+            "read" | "pull" => Permission::Read,
+            "triage" => Permission::Triage,
+            "write" | "push" => Permission::Write,
+            "maintain" => Permission::Maintain,
+            "admin" => Permission::Admin,
+            other => Permission::Native(other.to_owned()),
+        }
+    }
+
+    fn request(&self, token: &str, method: Method, path: &str) -> PendingRequest {
+        client::base_url(&self.url)
+            .request(method, path)
+            .token(token)
+            .accept("application/vnd.github+json")
+            .header("x-github-api-version", API_VERSION)
+    }
+
+    /// A request in `org` with these path parameters.
+    async fn api(
+        &self,
+        org: &str,
+        method: Method,
+        path: &str,
+        parameters: &[(&str, &str)],
+    ) -> Result<PendingRequest> {
+        let token = self.token(org).await?;
+        Ok(self
+            .request(&token, method, path)
+            .url_parameters(parameters.to_vec()))
+    }
+
+    /// Every page of a list in `org`.
+    async fn list<T: serde::de::DeserializeOwned>(
+        &self,
+        org: &str,
+        path: &str,
+        parameters: &[(&str, &str)],
+        query: &[(&str, &str)],
+    ) -> Result<Vec<T>> {
+        let token = self.token(org).await?;
+        let first = self
+            .request(&token, Method::GET, path)
+            .url_parameters(parameters.to_vec())
+            .query(query.to_vec())
+            .query([("per_page", "100")]);
+        http::pages(NAME, first, |url| self.request(&token, Method::GET, url)).await
+    }
+
+    /// The token for requests in `org`: the configured one, or the App installation's.
+    async fn token(&self, org: &str) -> Result<String> {
+        let (id, key, installation) = match &self.auth {
+            Auth::Token(token) => return Ok(token.clone()),
+            Auth::Missing => {
+                return Err(Error::NotConfigured {
+                    provider: NAME.to_owned(),
+                    missing: "GITHUB_TOKEN, or GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY",
+                });
+            }
+            Auth::Invalid(message) => return Err(Error::Invalid(message.clone())),
+            Auth::App {
+                id,
+                key,
+                installation,
+            } => (id, key, installation),
+        };
+        let cache = installation.as_deref().unwrap_or(org);
+        if let Some(token) = self.tokens.get(cache) {
+            return Ok(token);
+        }
+
+        let jwt = jwt(id, key)?;
+        let installation = match installation {
+            Some(installation) => installation.clone(),
+            None => {
+                let found: Value = http::json(
+                    NAME,
+                    self.request(&jwt, Method::GET, "/orgs/{org}/installation")
+                        .url_parameters([("org", org)]),
+                )
+                .await?;
+                found["id"].to_string()
+            }
+        };
+        #[derive(Deserialize)]
+        struct Issued {
+            token: String,
+            expires_at: Timestamp,
+        }
+        let issued: Issued = http::json(
+            NAME,
+            self.request(
+                &jwt,
+                Method::POST,
+                "/app/installations/{installation}/access_tokens",
+            )
+            .url_parameters([("installation", installation.as_str())]),
+        )
+        .await?;
+        self.tokens.put(cache, &issued.token, issued.expires_at);
+        tracing::debug!(org, installation, "Issued a GitHub App installation token");
+
+        Ok(issued.token)
+    }
+
+    async fn user_id(&self, org: &str, login: &str) -> Result<Value> {
+        let user: Value = http::json(
+            NAME,
+            self.api(org, Method::GET, "/users/{login}", &[("login", login)])
+                .await?,
+        )
+        .await?;
+        Ok(user["id"].clone())
+    }
+}
+
+/// An RSA private key from PEM, in PKCS #1 as GitHub issues it or PKCS #8, or from a `.pem` file.
+fn private_key(value: &str) -> Result<RsaKeyPair, String> {
+    let pem = if value.contains("-----BEGIN") {
+        value.replace("\\n", "\n")
+    } else {
+        std::fs::read_to_string(value.trim())
+            .map_err(|error| format!("GITHUB_APP_PRIVATE_KEY can't be read: {error}"))?
+    };
+    let invalid =
+        |reason: &str| format!("GITHUB_APP_PRIVATE_KEY isn't an RSA private key: {reason}");
+    let pkcs1 = pem.contains("BEGIN RSA PRIVATE KEY");
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .flat_map(|line| line.chars().filter(|char| !char.is_whitespace()))
+        .collect();
+    let der = STANDARD
+        .decode(body)
+        .map_err(|_| invalid("its PEM isn't base64"))?;
+    let key = if pkcs1 {
+        RsaKeyPair::from_der(&der)
+    } else {
+        RsaKeyPair::from_pkcs8(&der)
+    };
+    key.map_err(|rejected| invalid(&rejected.to_string()))
+}
+
+/// The App's JSON Web Token: issued a minute ago, for clock drift, and valid for nine minutes, as
+/// GitHub allows at most ten.
+fn jwt(app: &str, key: &RsaKeyPair) -> Result<String> {
+    let now = laravel::now().timestamp().as_second();
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD
+        .encode(json!({ "iat": now - 60, "exp": now + 540, "iss": app }).to_string());
+    let message = format!("{header}.{claims}");
+    let mut signature = vec![0; key.public().modulus_len()];
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        message.as_bytes(),
+        &mut signature,
+    )
+    .map_err(|_| Error::Invalid("the GitHub App's JSON Web Token couldn't be signed".to_owned()))?;
+
+    Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
+}
+
+fn team(value: &Value) -> Team {
+    Team {
+        id: http::text(&value["id"]),
+        slug: http::text(&value["slug"]),
+        name: http::text(&value["name"]),
+        description: value["description"].as_str().map(str::to_owned),
+    }
+}
+
+fn invitation(value: &Value, request_id: Option<String>) -> Invitation {
+    Invitation {
+        id: Some(http::text(&value["id"])),
+        invitee: value["login"]
+            .as_str()
+            .or_else(|| value["email"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        role: value["role"].as_str().map(str::to_owned),
+        request_id,
+    }
+}
+
+#[async_trait]
+impl Provider for GitHub {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn capabilities(&self) -> &[Operation] {
+        Self::CAPABILITIES
+    }
+
+    async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {
+        let role = match role {
+            Permission::Admin => "admin",
+            Permission::Native(role) => role,
+            _ => "direct_member",
+        };
+        let body = match invitee {
+            Invitee::Email(email) => json!({ "email": email, "role": role }),
+            Invitee::Id(id) => json!({
+                "invitee_id": id.parse::<i64>().map_err(|_| Error::Invalid(format!("`{id}` isn't a GitHub user ID")))?,
+                "role": role,
+            }),
+            Invitee::Username(login) => {
+                json!({ "invitee_id": self.user_id(org, login).await?, "role": role })
+            }
+        };
+        let request = self
+            .api(
+                org,
+                Method::POST,
+                "/orgs/{org}/invitations",
+                &[("org", org)],
+            )
+            .await?
+            .json(body);
+        match http::send(NAME, request).await {
+            Ok(response) => {
+                let request_id = http::request_id(&response);
+                Ok(invitation(&http::decode(NAME, &response)?, request_id))
+            }
+            Err(error) if http::already(&error) => Ok(Invitation {
+                id: None,
+                invitee: invitee.to_string(),
+                role: Some(role.to_owned()),
+                request_id: None,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn remove_member(&self, org: &str, user: &str) -> Result<Receipt> {
+        let request = self
+            .api(
+                org,
+                Method::DELETE,
+                "/orgs/{org}/members/{user}",
+                &[("org", org), ("user", user)],
+            )
+            .await?;
+        http::gone(http::send(NAME, request).await)
+    }
+
+    async fn members(&self, org: &str) -> Result<Vec<Member>> {
+        let members: Vec<Value> = self
+            .list(org, "/orgs/{org}/members", &[("org", org)], &[])
+            .await?;
+        Ok(members
+            .iter()
+            .map(|member| Member {
+                id: http::text(&member["id"]),
+                username: http::text(&member["login"]),
+                role: None,
+            })
+            .collect())
+    }
+
+    async fn pending_invitations(&self, org: &str) -> Result<Vec<Invitation>> {
+        let invitations: Vec<Value> = self
+            .list(org, "/orgs/{org}/invitations", &[("org", org)], &[])
+            .await?;
+        Ok(invitations
+            .iter()
+            .map(|value| invitation(value, None))
+            .collect())
+    }
+
+    async fn cancel_invitation(&self, org: &str, invitation: &str) -> Result<Receipt> {
+        let request = self
+            .api(
+                org,
+                Method::DELETE,
+                "/orgs/{org}/invitations/{invitation}",
+                &[("org", org), ("invitation", invitation)],
+            )
+            .await?;
+        http::gone(http::send(NAME, request).await)
+    }
+
+    async fn teams(&self, org: &str) -> Result<Vec<Team>> {
+        let teams: Vec<Value> = self
+            .list(org, "/orgs/{org}/teams", &[("org", org)], &[])
+            .await?;
+        Ok(teams.iter().map(team).collect())
+    }
+
+    async fn create_team(&self, org: &str, spec: &TeamSpec) -> Result<Team> {
+        let request = self
+            .api(org, Method::POST, "/orgs/{org}/teams", &[("org", org)])
+            .await?
+            .json(json!({
+                "name": spec.name,
+                "description": spec.description,
+                "privacy": "closed",
+                "parent_team_slug": spec.parent,
+            }));
+        Ok(team(&http::json(NAME, request).await?))
+    }
+
+    async fn update_team(&self, org: &str, slug: &str, changes: &TeamSpec) -> Result<Team> {
+        let request = self
+            .api(
+                org,
+                Method::PATCH,
+                "/orgs/{org}/teams/{team}",
+                &[("org", org), ("team", slug)],
+            )
+            .await?
+            .json(json!({ "name": changes.name, "description": changes.description }));
+        Ok(team(&http::json(NAME, request).await?))
+    }
+
+    async fn delete_team(&self, org: &str, slug: &str) -> Result<Receipt> {
+        let request = self
+            .api(
+                org,
+                Method::DELETE,
+                "/orgs/{org}/teams/{team}",
+                &[("org", org), ("team", slug)],
+            )
+            .await?;
+        http::gone(http::send(NAME, request).await)
+    }
+
+    /// The team's direct members, maintainers first. Members who belong through a child team
+    /// are left out, when GitHub says which they are.
+    async fn team_members(&self, org: &str, slug: &str) -> Result<Vec<Member>> {
+        let mut members = Vec::new();
+        for role in [TeamRole::Maintainer, TeamRole::Member] {
+            let listed: Vec<Value> = self
+                .list(
+                    org,
+                    "/orgs/{org}/teams/{team}/members",
+                    &[("org", org), ("team", slug)],
+                    &[("role", &role.to_string())],
+                )
+                .await?;
+            members.extend(
+                listed
+                    .iter()
+                    .filter(|member| member["inherited"] != true)
+                    .map(|member| Member {
+                        id: http::text(&member["id"]),
+                        username: http::text(&member["login"]),
+                        role: Some(role.to_string()),
+                    }),
+            );
+        }
+        Ok(members)
+    }
+
+    async fn add_team_member(
+        &self,
+        org: &str,
+        slug: &str,
+        user: &str,
+        role: TeamRole,
+    ) -> Result<Receipt> {
+        let request = self
+            .api(
+                org,
+                Method::PUT,
+                "/orgs/{org}/teams/{team}/memberships/{user}",
+                &[("org", org), ("team", slug), ("user", user)],
+            )
+            .await?
+            .json(json!({ "role": role.to_string() }));
+        let response = http::send(NAME, request).await?;
+        Ok(http::receipt(&response, None))
+    }
+
+    async fn remove_team_member(&self, org: &str, slug: &str, user: &str) -> Result<Receipt> {
+        let request = self
+            .api(
+                org,
+                Method::DELETE,
+                "/orgs/{org}/teams/{team}/memberships/{user}",
+                &[("org", org), ("team", slug), ("user", user)],
+            )
+            .await?;
+        http::gone(http::send(NAME, request).await)
+    }
+
+    /// Direct collaborators and teams. GitHub reports a collaborator's highest role from every
+    /// source, so one who also has access through a team shows that team's role if it's higher.
+    async fn repo_access(&self, org: &str, repo: &str) -> Result<Vec<RepoAccess>> {
+        let parameters = [("owner", org), ("repo", repo)];
+        let users: Vec<Value> = self
+            .list(
+                org,
+                "/repos/{owner}/{repo}/collaborators",
+                &parameters,
+                &[("affiliation", "direct")],
+            )
+            .await?;
+        let teams: Vec<Value> = self
+            .list(org, "/repos/{owner}/{repo}/teams", &parameters, &[])
+            .await?;
+        Ok(users
+            .iter()
+            .map(|user| RepoAccess {
+                subject: Subject::User(http::text(&user["login"])),
+                permission: Self::from_native(&http::text(&user["role_name"])),
+            })
+            .chain(teams.iter().map(|team| RepoAccess {
+                subject: Subject::Team(http::text(&team["slug"])),
+                permission: Self::from_native(&http::text(&team["permission"])),
+            }))
+            .collect())
+    }
+
+    /// A user outside the organization gets an invitation to the repository, whose ID the
+    /// receipt holds, and has access once they accept it.
+    async fn grant_repo(
+        &self,
+        org: &str,
+        repo: &str,
+        subject: &Subject,
+        permission: &Permission,
+    ) -> Result<Receipt> {
+        let (path, parameters) = match subject {
+            Subject::User(user) => (
+                "/repos/{owner}/{repo}/collaborators/{user}",
+                vec![("owner", org), ("repo", repo), ("user", user.as_str())],
+            ),
+            Subject::Team(team) => (
+                "/orgs/{org}/teams/{team}/repos/{owner}/{repo}",
+                vec![
+                    ("org", org),
+                    ("team", team.as_str()),
+                    ("owner", org),
+                    ("repo", repo),
+                ],
+            ),
+        };
+        let request = self
+            .api(org, Method::PUT, path, &parameters)
+            .await?
+            .json(json!({ "permission": Self::to_native(permission) }));
+        let response = http::send(NAME, request).await?;
+        let invitation = (response.status() == 201)
+            .then(|| http::decode::<Value>(NAME, &response).map(|body| http::text(&body["id"])))
+            .transpose()?;
+        Ok(http::receipt(&response, invitation))
+    }
+
+    /// Removing a user also withdraws the repository invitations they haven't accepted.
+    async fn revoke_repo(&self, org: &str, repo: &str, subject: &Subject) -> Result<Receipt> {
+        let user = match subject {
+            Subject::Team(team) => {
+                let request = self
+                    .api(
+                        org,
+                        Method::DELETE,
+                        "/orgs/{org}/teams/{team}/repos/{owner}/{repo}",
+                        &[("org", org), ("team", team), ("owner", org), ("repo", repo)],
+                    )
+                    .await?;
+                return http::gone(http::send(NAME, request).await);
+            }
+            Subject::User(user) => user,
+        };
+        let request = self
+            .api(
+                org,
+                Method::DELETE,
+                "/repos/{owner}/{repo}/collaborators/{user}",
+                &[("owner", org), ("repo", repo), ("user", user)],
+            )
+            .await?;
+        let receipt = http::gone(http::send(NAME, request).await)?;
+
+        let invitations: Vec<Value> = self
+            .list(
+                org,
+                "/repos/{owner}/{repo}/invitations",
+                &[("owner", org), ("repo", repo)],
+                &[],
+            )
+            .await?;
+        for invitation in invitations.iter().filter(|invitation| {
+            invitation["invitee"]["login"]
+                .as_str()
+                .is_some_and(|login| login.eq_ignore_ascii_case(user))
+        }) {
+            let id = http::text(&invitation["id"]);
+            let request = self
+                .api(
+                    org,
+                    Method::DELETE,
+                    "/repos/{owner}/{repo}/invitations/{invitation}",
+                    &[("owner", org), ("repo", repo), ("invitation", &id)],
+                )
+                .await?;
+            http::gone(http::send(NAME, request).await)?;
+        }
+
+        Ok(receipt)
+    }
+
+    async fn effective_access(
+        &self,
+        org: &str,
+        repo: &str,
+        user: &str,
+    ) -> Result<Option<Permission>> {
+        let request = self
+            .api(
+                org,
+                Method::GET,
+                "/repos/{owner}/{repo}/collaborators/{user}/permission",
+                &[("owner", org), ("repo", repo), ("user", user)],
+            )
+            .await?;
+        match http::json::<Value>(NAME, request).await {
+            Ok(found) => Ok(found["role_name"]
+                .as_str()
+                .filter(|role| *role != "none")
+                .map(Self::from_native)),
+            Err(error) if error.is_status(404) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permissions_map_both_ways() {
+        for permission in Permission::SHARED {
+            assert_eq!(
+                GitHub::from_native(&GitHub::to_native(&permission)),
+                permission
+            );
+        }
+        assert_eq!(GitHub::to_native(&Permission::Write), "push");
+        assert_eq!(GitHub::from_native("write"), Permission::Write);
+        assert_eq!(GitHub::from_native("read"), Permission::Read);
+        let moderate = Permission::Native("moderate".into());
+        assert_eq!(GitHub::to_native(&moderate), "moderate");
+        assert_eq!(GitHub::from_native("moderate"), moderate);
+    }
+
+    #[test]
+    fn a_broken_private_key_is_reported() {
+        let error = private_key(
+            "-----BEGIN RSA PRIVATE KEY-----\nnot base64!\n-----END RSA PRIVATE KEY-----",
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("isn't an RSA private key"), "{error}");
+        let error = private_key("/nowhere/app.pem").err().unwrap();
+        assert!(error.contains("can't be read"), "{error}");
+    }
+}

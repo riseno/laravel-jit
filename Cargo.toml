@@ -1,0 +1,49 @@
+[package]
+name = "laravel-jit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Git hosting access management and just-in-time access for Laravel Rust: GitHub, GitLab and Bitbucket providers, time-limited grants, approvals and an audit trail."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-jit"
+keywords = ["laravel", "access", "jit", "github", "gitlab"]
+categories = ["web-programming", "development-tools"]
+publish = false
+exclude = [".env", "*.sqlite*"]
+
+[package.metadata.docs.rs]
+# The default `database` feature needs a driver to build.
+features = ["laravel/database-sqlite"]
+
+[features]
+default = ["github", "gitlab", "bitbucket", "database"]
+github = []
+gitlab = []
+bitbucket = []
+# Grants, approvals, expiry, reconcile and the audit log, in the `jit_*` tables. laravel-rust's
+# `database` builds only with a driver, which the application enables, such as
+# `database-postgres`, and the tests' dev-dependency does with `database-sqlite`.
+database = ["laravel/database"]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false }
+# `Provider` is a trait object, which `async fn` in traits can't be yet.
+async-trait = "0.1"
+# The rest are already in laravel-rust's dependency tree. `ring` and `base64` sign a GitHub App's
+# JSON Web Token.
+base64 = "0.23"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+
+# A third-party provider and a grant that expires, which the README's "Trying it out" runs.
+[[example]]
+name = "jit-demo"
+required-features = ["database"]

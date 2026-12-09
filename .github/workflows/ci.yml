@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    # Tags run the same checks through release.yml.
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Each test binary links all of Laravel, for two feature sets. With debug info they fill the
+  # runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      # `--all-targets` and `cargo test` build examples/jit-demo too. The tests' SQLite comes from
+      # the dev-dependencies, since laravel-rust's `database` needs a driver.
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      # The providers on their own, without grants.
+      - run: cargo clippy --lib --no-default-features --features github,gitlab,bitbucket -- -D warnings
+      - run: cargo clippy --lib --no-default-features -- -D warnings
+      # The GitHub App test signs with a key that `openssl` makes, so none sits in the repository.
+      - run: cargo test
+      - run: cargo test --all-features
+      - run: cargo doc --no-deps --features laravel/database-sqlite
+        env:
+          RUSTDOCFLAGS: -D warnings
