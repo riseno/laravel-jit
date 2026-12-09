@@ -443,11 +443,11 @@ Set `GITHUB_TOKEN` and the other credentials to any value in your test environme
 
 ### Live tests
 
-`tests/live` runs the providers against real hosts, on throwaway accounts: per host, an invitation that's listed as pending and cancelled, a team that's created, joined, left and deleted, repository access that's granted, checked in effect and revoked, and a two-minute grant that the scheduler's own expiry task ends. Each team it creates is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when the test fails, along with leftovers from a run that crashed. Plain `cargo test` never builds it, and CI never runs it.
+`tests/live` runs the providers against real hosts, on throwaway accounts: per host, an invitation that's listed as pending and cancelled, a team that's created, joined, left and deleted, repository access that's granted, checked in effect and revoked, and a two-minute grant that the scheduler's own expiry task ends. Each team it creates is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when the test fails, along with leftovers from a run that crashed. Plain `cargo test` never builds it, and CI runs only its setup check, against a fake host.
 
 Set up accounts you can lose, never your real organization:
 
-- **GitHub**: a new organization, a private repository in it, a second account that's a member of the organization without direct access to the repository, and an email address that isn't in the organization. Use a fine-grained token whose resource owner is the organization, with Organization **Members: Read and write** and Repository **Administration: Read and write** and **Metadata: Read** on the repository, from an organization owner. A classic token needs `admin:org` and `repo`. A GitHub App needs the same permissions, installed on the organization.
+- **GitHub**: a new organization whose base permission is Read or No permission, a private repository in it, a second account that's a plain member of the organization, not an owner and not the token's own account, without access above read to the repository, and an email address that isn't in the organization. Use a fine-grained token whose resource owner is the organization, with Organization **Members: Read and write** and Repository **Administration: Read and write** and **Metadata: Read** on the repository, from an organization owner. A classic token needs `admin:org` and `repo`. A GitHub App needs the same permissions, installed on the organization.
 - **GitLab**: a new group, a project in it, a second user who isn't a member of the group or the project, and an email address that isn't. Use a group access token with the Owner role, or an owner's personal access token, with the `api` scope.
 - **Bitbucket Cloud**: a new workspace, a repository in it, and a second account that's a member of the workspace without an explicit permission on the repository, by its Atlassian account ID. Use an Atlassian API token of a workspace admin, with `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`. API 2.0 can't invite people or manage groups, so Bitbucket runs the repository and grant tests only.
 
@@ -457,7 +457,7 @@ Set up accounts you can lose, never your real organization:
 | GitLab | `JIT_LIVE_GITLAB_URL`, `JIT_LIVE_GITLAB_GROUP`, `JIT_LIVE_GITLAB_PROJECT` (its path in the group), `JIT_LIVE_GITLAB_USER` (the second user's username), `JIT_LIVE_GITLAB_INVITEE`, `JIT_LIVE_GITLAB_TOKEN` |
 | Bitbucket Cloud | `JIT_LIVE_BITBUCKET_WORKSPACE`, `JIT_LIVE_BITBUCKET_REPO`, `JIT_LIVE_BITBUCKET_USER` (the second account's ID), `JIT_LIVE_BITBUCKET_EMAIL` and `JIT_LIVE_BITBUCKET_API_TOKEN` |
 
-A test whose variables aren't set says which, and passes. To run it locally, export the variables, then:
+A test whose variables aren't set says which, and passes. Each test first checks the second account against the list above, through the host's API, and fails with what to fix, such as `JIT_LIVE_GITHUB_USER is an owner of the org; make it a plain member`. With a GitHub token it also reads whose token it is, the account's organization role, and the base permission. Under a GitHub App, an owner or a high base permission shows as access above read. To run it locally, export the variables, then:
 
 ```shell
 cargo test --features live-tests --test live -- --ignored --test-threads=1 --nocapture

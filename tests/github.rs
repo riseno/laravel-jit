@@ -185,7 +185,6 @@ async fn teams_and_their_members(_app: Application) {
         routes(&[
             ("GET /orgs/acme/teams?per_page=100", ok(json!([oncall]))),
             ("POST /orgs/acme/teams", answer(201, oncall.clone())),
-            ("PATCH /orgs/acme/teams/oncall", ok(oncall.clone())),
             ("DELETE /orgs/acme/teams/oncall", status(204)),
             (
                 "GET /orgs/acme/teams/oncall/members?role=maintainer&per_page=100",
@@ -215,32 +214,10 @@ async fn teams_and_their_members(_app: Application) {
     assert_eq!(teams[0].description.as_deref(), Some("Pager"));
 
     let created = github
-        .create_team(
-            "acme",
-            &TeamSpec::new("On-call").description("Pager").parent("eng"),
-        )
+        .create_team("acme", &TeamSpec::new("On-call"))
         .await
         .unwrap();
     assert_eq!(created.id, "7");
-    // API version 2026-03-10 removed the team's `permission`, so none is sent...
-    assert_eq!(
-        body(&request(&http, "POST /orgs/acme/teams")),
-        json!({
-            "name": "On-call",
-            "description": "Pager",
-            "privacy": "closed",
-            "parent_team_slug": "eng",
-        })
-    );
-
-    github
-        .update_team("acme", "oncall", &TeamSpec::new("On call"))
-        .await
-        .unwrap();
-    assert_eq!(
-        body(&request(&http, "PATCH /orgs/acme/teams/oncall")),
-        json!({ "name": "On call", "description": null })
-    );
 
     let members = github.team_members("acme", "oncall").await.unwrap();
     let roles: Vec<(&str, Option<&str>)> = members
@@ -269,6 +246,77 @@ async fn teams_and_their_members(_app: Application) {
         .await
         .unwrap();
     github.delete_team("acme", "oncall").await.unwrap();
+}
+
+#[laravel::test(app = common::create)]
+async fn team_bodies_send_only_what_is_set(_app: Application) {
+    let oncall = json!({ "id": 7, "slug": "oncall", "name": "On-call" });
+    let http = client::fake().with(
+        "*",
+        routes(&[
+            (
+                "GET /orgs/acme/teams/eng",
+                ok(json!({ "id": 3, "slug": "eng" })),
+            ),
+            ("POST /orgs/acme/teams", answer(201, oncall.clone())),
+            ("PATCH /orgs/acme/teams/oncall", ok(oncall)),
+        ]),
+    );
+    let github = provider("github").await;
+    let created = || body(&request(&http, "POST /orgs/acme/teams"));
+    let updated = || body(&request(&http, "PATCH /orgs/acme/teams/oncall"));
+
+    // GitHub takes the parent's ID, and refuses a `null` for a setting that isn't given. API
+    // version 2026-03-10 removed the team's `permission`, so none is sent...
+    github
+        .create_team(
+            "acme",
+            &TeamSpec::new("On-call").description("Pager").parent("eng"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        created(),
+        json!({
+            "name": "On-call",
+            "description": "Pager",
+            "privacy": "closed",
+            "parent_team_id": 3,
+        })
+    );
+    github
+        .create_team("acme", &TeamSpec::new("On-call"))
+        .await
+        .unwrap();
+    assert_eq!(created(), json!({ "name": "On-call", "privacy": "closed" }));
+
+    github
+        .update_team(
+            "acme",
+            "oncall",
+            &TeamSpec::new("On call").description("Pager"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated(),
+        json!({ "name": "On call", "description": "Pager" })
+    );
+    github
+        .update_team("acme", "oncall", &TeamSpec::new("On call"))
+        .await
+        .unwrap();
+    assert_eq!(updated(), json!({ "name": "On call" }));
+    assert_eq!(
+        sent(&http),
+        [
+            "GET /orgs/acme/teams/eng",
+            "POST /orgs/acme/teams",
+            "POST /orgs/acme/teams",
+            "PATCH /orgs/acme/teams/oncall",
+            "PATCH /orgs/acme/teams/oncall",
+        ]
+    );
 }
 
 #[laravel::test(app = common::create)]

@@ -384,13 +384,15 @@ impl Provider for GitLab {
             Some(parent) => self.group_id(&path(org, parent)).await?,
             None => self.group_id(org).await?,
         };
-        let request = self.request(Method::POST, "/groups")?.json(json!({
-            "name": spec.name,
-            "path": slug(&spec.name),
-            "parent_id": parent,
-            "description": spec.description,
-            "visibility": "private",
-        }));
+        let request = self
+            .request(Method::POST, "/groups")?
+            .json(http::without_nulls(json!({
+                "name": spec.name,
+                "path": slug(&spec.name),
+                "parent_id": parent,
+                "description": spec.description,
+                "visibility": "private",
+            })));
         Ok(team(&http::json(NAME, request).await?))
     }
 
@@ -401,7 +403,9 @@ impl Provider for GitLab {
                 "/groups/{group}",
                 &[("group", &path(org, slug))],
             )?
-            .json(json!({ "name": changes.name, "description": changes.description }));
+            .json(http::without_nulls(
+                json!({ "name": changes.name, "description": changes.description }),
+            ));
         Ok(team(&http::json(NAME, request).await?))
     }
 

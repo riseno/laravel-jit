@@ -6,18 +6,21 @@
 //! cargo test --features live-tests --test live -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
-//! A test whose variables aren't set says which and passes. Each team it creates is named
-//! `jit-live-…`, and what a test creates or grants is removed afterwards, even when it fails, as
-//! are leftovers from a run that crashed.
+//! A test whose variables aren't set says which and passes. Each test first checks the accounts
+//! are set up as the README says, and fails with what to fix if they aren't. Each team it creates
+//! is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when it
+//! fails, as are leftovers from a run that crashed.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_jit::{
     GrantRequest, Invitee, Jit, JitServiceProvider, Permission, Provider, Status, Subject,
     TeamRole, TeamSpec,
 };
+use serde_json::Value;
 
 /// What each team this suite creates is named with.
 const PREFIX: &str = "jit-live-";
@@ -27,7 +30,7 @@ struct Host {
     provider: &'static str,
     org: String,
     repo: String,
-    /// A member of the organization without direct access to the repository.
+    /// The second account, which the tests add to a team and grant access to.
     user: String,
     /// The provider's settings, as the application reads them.
     envs: Vec<(&'static str, String)>,
@@ -123,25 +126,33 @@ fn bitbucket(vars: &mut Vars) -> Host {
     }
 }
 
-/// Run `body` in an application with only this host's credentials, on SQLite in memory, then
-/// `cleanup` whatever happened, then fail with what went wrong.
-async fn run(
-    host: &Host,
-    body: impl AsyncFnOnce(&Application) -> Result<(), String>,
-    cleanup: impl AsyncFnOnce() -> Result<(), String>,
-) {
+/// An application with only this host's credentials, on SQLite in memory.
+fn app(host: &Host) -> Application {
     let mut envs = vec![("DATABASE_URL", "sqlite::memory:".to_owned())];
     envs.extend(host.envs.iter().cloned());
-    let app = Application::configure()
+    Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs(envs)
         .with_providers(|providers| {
             providers.add(JitServiceProvider::new());
         })
         .refresh_database()
-        .create();
+        .create()
+}
+
+/// Run `body` in the host's [`app`] once the setup is [`ready`], then `cleanup` whatever
+/// happened, then fail with what went wrong.
+async fn run(
+    host: &Host,
+    body: impl AsyncFnOnce(&Application) -> Result<(), String>,
+    cleanup: impl AsyncFnOnce() -> Result<(), String>,
+) {
+    let app = app(host);
     app.scope(async || {
-        let outcome = body(&app).await;
+        let outcome = match ready(host).await {
+            Ok(()) => body(&app).await,
+            unready => unready,
+        };
         let cleaned = cleanup().await;
         if let Err(error) = outcome.and(cleaned) {
             panic!("{}: {error}", host.provider);
@@ -169,6 +180,108 @@ fn call<T>(result: laravel_jit::Result<T>, what: &str) -> Result<T, String> {
 
 async fn provider(host: &Host) -> Arc<dyn Provider> {
     laravel_jit::provider(host.provider).await.unwrap()
+}
+
+// The setup: whether the second account is what the README asks for...
+
+/// Take away the direct access an earlier run left, then check the second account: a member of
+/// the GitHub organization or Bitbucket workspace but not of the GitLab group, with read at most
+/// on the repository.
+async fn ready(host: &Host) -> Result<(), String> {
+    revoke(host).await?;
+    let provider = provider(host).await;
+    let (org, repo, user) = (&host.org, &host.repo, &host.user);
+    let var = format!("JIT_LIVE_{}_USER", host.provider.to_uppercase());
+    let member = call(provider.members(org).await, "members")?
+        .iter()
+        .any(|member| member.username.eq_ignore_ascii_case(user));
+    if host.provider == "gitlab" {
+        check(!member, || {
+            format!("{var} is a member of {org}; set it to a user who isn't")
+        })?;
+    } else {
+        check(member, || {
+            format!("{var} isn't an active member of {org}; add it as a plain member")
+        })?;
+    }
+    if host.provider == "github" {
+        github_ready(host).await?;
+    }
+    let access = call(
+        provider.effective_access(org, repo, user).await,
+        "effective_access",
+    )?;
+    let through = match host.provider {
+        "github" => "a team, the organization's base permission or an owner's role",
+        "gitlab" => "a parent group or a group the project is shared with",
+        _ => "a group, the repository's project or a workspace admin's role",
+    };
+    match access.filter(|access| !provider.covers(&Permission::Read, access)) {
+        Some(access) => Err(format!(
+            "{var} has {access} on {repo} already; take away what gives it ({through}), so it has read at most"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// What only GitHub's own API says, with `JIT_LIVE_GITHUB_TOKEN`: whose token it is, whether the
+/// second account is an owner, and the organization's base permission. A GitHub App's token
+/// isn't at hand, so under one the access check in [`ready`] alone catches these.
+async fn github_ready(host: &Host) -> Result<(), String> {
+    let Some((_, token)) = host
+        .envs
+        .iter()
+        .find(|(name, token)| *name == "GITHUB_TOKEN" && !token.is_empty())
+    else {
+        return Ok(());
+    };
+    let (org, user) = (host.org.as_str(), host.user.as_str());
+    let me = github_get(token, "/user", &[]).await?;
+    check(
+        !me["login"]
+            .as_str()
+            .is_some_and(|login| login.eq_ignore_ascii_case(user)),
+        || {
+            format!(
+                "JIT_LIVE_GITHUB_USER is {user}, the account JIT_LIVE_GITHUB_TOKEN belongs to; set it to a second account"
+            )
+        },
+    )?;
+    let membership = github_get(
+        token,
+        "/orgs/{org}/memberships/{user}",
+        &[("org", org), ("user", user)],
+    )
+    .await?;
+    check(membership["role"] != "admin", || {
+        format!("JIT_LIVE_GITHUB_USER is an owner of {org}; make it a plain member")
+    })?;
+    // GitHub shows it to owners only. Without it, the access check catches a base permission
+    // above read...
+    let settings = github_get(token, "/orgs/{org}", &[("org", org)]).await?;
+    match settings["default_repository_permission"].as_str() {
+        Some(base @ ("write" | "admin")) => Err(format!(
+            "{org}'s base permission is {base}; set it to Read or No permission"
+        )),
+        _ => Ok(()),
+    }
+}
+
+async fn github_get(token: &str, path: &str, parameters: &[(&str, &str)]) -> Result<Value, String> {
+    let response = client::base_url("https://api.github.com")
+        .get(path)
+        .url_parameters(parameters.to_vec())
+        .token(token)
+        .accept("application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|error| format!("GET {path}: {error}"))?;
+    check(response.successful(), || {
+        format!("GET {path}: {} {}", response.status(), response.text())
+    })?;
+    response
+        .json()
+        .map_err(|error| format!("GET {path}: {error}"))
 }
 
 // Invitations: invite, find it pending, cancel it...
@@ -373,10 +486,7 @@ async fn revoke(host: &Host) -> Result<(), String> {
 async fn repo_access(host: Host) {
     run(
         &host,
-        async |_| {
-            revoke(&host).await?;
-            grant_and_check(&host).await
-        },
+        async |_| grant_and_check(&host).await,
         async || revoke(&host).await,
     )
     .await;
@@ -428,13 +538,80 @@ async fn expiring_grant(host: &Host, app: &Application) -> Result<(), String> {
 async fn expiry(host: Host) {
     run(
         &host,
-        async |app| {
-            revoke(&host).await?;
-            expiring_grant(&host, app).await
-        },
+        async |app| expiring_grant(&host, app).await,
         async || revoke(&host).await,
     )
     .await;
+}
+
+// The setup check against `client::fake()`, which `cargo test --all-features` runs...
+
+#[laravel::test]
+async fn the_setup_check_names_the_fix() {
+    let host = Host {
+        provider: "github",
+        org: "acme".into(),
+        repo: "api".into(),
+        user: "octocat".into(),
+        envs: vec![("GITHUB_TOKEN", "ghp_test".into())],
+    };
+    for (token_of, role, base, access, error) in [
+        ("ops", "member", "read", "read", None),
+        (
+            "octocat",
+            "admin",
+            "admin",
+            "admin",
+            Some(
+                "JIT_LIVE_GITHUB_USER is octocat, the account JIT_LIVE_GITHUB_TOKEN belongs to; set it to a second account",
+            ),
+        ),
+        (
+            "ops",
+            "admin",
+            "read",
+            "admin",
+            Some("JIT_LIVE_GITHUB_USER is an owner of acme; make it a plain member"),
+        ),
+        (
+            "ops",
+            "member",
+            "write",
+            "write",
+            Some("acme's base permission is write; set it to Read or No permission"),
+        ),
+        (
+            "ops",
+            "member",
+            "none",
+            "maintain",
+            Some(
+                "JIT_LIVE_GITHUB_USER has maintain on api already; take away what gives it (a team, the organization's base permission or an owner's role), so it has read at most",
+            ),
+        ),
+    ] {
+        app(&host)
+            .scope(async || {
+                // The revoke's `DELETE` and its list of invitations get `[]`...
+                let _fake = client::fake().with("*", move |request: &client::Request| {
+                    let path = request.url().trim_start_matches("https://api.github.com");
+                    client::response().json(match path {
+                        "/orgs/acme/members?per_page=100" => json!([{ "login": "octocat" }]),
+                        "/user" => json!({ "login": token_of }),
+                        "/orgs/acme/memberships/octocat" => {
+                            json!({ "state": "active", "role": role })
+                        }
+                        "/orgs/acme" => json!({ "default_repository_permission": base }),
+                        "/repos/acme/api/collaborators/octocat/permission" => {
+                            json!({ "role_name": access })
+                        }
+                        _ => json!([]),
+                    })
+                });
+                assert_eq!(ready(&host).await.err().as_deref(), error);
+            })
+            .await;
+    }
 }
 
 // The tests, by host. Bitbucket's API 2.0 can't invite people or manage groups...

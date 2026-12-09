@@ -129,6 +129,16 @@ pub(crate) fn filled(value: &Option<String>) -> Option<String> {
     value.clone().filter(|value| !value.trim().is_empty())
 }
 
+#[cfg(any(feature = "github", feature = "gitlab"))]
+/// A JSON object without its `null` fields, so what isn't set isn't sent: GitHub refuses a `null`
+/// where it takes a string, and GitLab clears the setting.
+pub(crate) fn without_nulls(mut body: Value) -> Value {
+    if let Some(fields) = body.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    body
+}
+
 /// Removing what's already gone isn't an error: a `404` becomes an empty receipt.
 pub(crate) fn gone(result: Result<Response>) -> Result<Receipt> {
     match result {

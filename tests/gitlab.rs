@@ -233,6 +233,28 @@ async fn subgroups_are_teams(_app: Application) {
         body(&request(&http, "PUT /api/v4/groups/acme%2Fon-call")),
         json!({ "name": "On call", "description": "Pager" })
     );
+    // A description that isn't given is left out, as GitLab would clear it for a `null`...
+    gitlab
+        .create_team("acme", &TeamSpec::new("On-call"))
+        .await
+        .unwrap();
+    assert_eq!(
+        body(&request(&http, "POST /api/v4/groups")),
+        json!({
+            "name": "On-call",
+            "path": "on-call",
+            "parent_id": 5,
+            "visibility": "private",
+        })
+    );
+    gitlab
+        .update_team("acme", "on-call", &TeamSpec::new("On call"))
+        .await
+        .unwrap();
+    assert_eq!(
+        body(&request(&http, "PUT /api/v4/groups/acme%2Fon-call")),
+        json!({ "name": "On call" })
+    );
 
     let members = gitlab.team_members("acme", "on-call").await.unwrap();
     let roles: Vec<Option<&str>> = members

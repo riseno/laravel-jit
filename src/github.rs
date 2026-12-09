@@ -423,16 +423,35 @@ impl Provider for GitHub {
         Ok(teams.iter().map(team).collect())
     }
 
+    /// A team nested under another is sent with the parent's ID, which GitHub takes rather than
+    /// its slug.
     async fn create_team(&self, org: &str, spec: &TeamSpec) -> Result<Team> {
+        let parent = match &spec.parent {
+            Some(parent) => {
+                let found: Value = http::json(
+                    NAME,
+                    self.api(
+                        org,
+                        Method::GET,
+                        "/orgs/{org}/teams/{team}",
+                        &[("org", org), ("team", parent)],
+                    )
+                    .await?,
+                )
+                .await?;
+                found["id"].clone()
+            }
+            None => Value::Null,
+        };
         let request = self
             .api(org, Method::POST, "/orgs/{org}/teams", &[("org", org)])
             .await?
-            .json(json!({
+            .json(http::without_nulls(json!({
                 "name": spec.name,
                 "description": spec.description,
                 "privacy": "closed",
-                "parent_team_slug": spec.parent,
-            }));
+                "parent_team_id": parent,
+            })));
         Ok(team(&http::json(NAME, request).await?))
     }
 
@@ -445,7 +464,9 @@ impl Provider for GitHub {
                 &[("org", org), ("team", slug)],
             )
             .await?
-            .json(json!({ "name": changes.name, "description": changes.description }));
+            .json(http::without_nulls(
+                json!({ "name": changes.name, "description": changes.description }),
+            ));
         Ok(team(&http::json(NAME, request).await?))
     }
 
