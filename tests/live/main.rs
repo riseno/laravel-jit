@@ -11,7 +11,7 @@
 //! is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when it
 //! fails, as are leftovers from a run that crashed.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel::http::client;
@@ -184,17 +184,17 @@ async fn provider(host: &Host) -> Arc<dyn Provider> {
 
 // The setup: whether the second account is what the README asks for...
 
-/// Take away the direct access an earlier run left, then check the second account: a member of
-/// the GitHub organization or Bitbucket workspace but not of the GitLab group, with read at most
-/// on the repository.
+fn user_var(host: &Host) -> String {
+    format!("JIT_LIVE_{}_USER", host.provider.to_uppercase())
+}
+
+/// Check the second account is a member of the GitHub organization or Bitbucket workspace but not
+/// of the GitLab group, and on GitHub neither an owner nor the token's own account.
 async fn ready(host: &Host) -> Result<(), String> {
-    revoke(host).await?;
-    let provider = provider(host).await;
-    let (org, repo, user) = (&host.org, &host.repo, &host.user);
-    let var = format!("JIT_LIVE_{}_USER", host.provider.to_uppercase());
-    let member = call(provider.members(org).await, "members")?
+    let (org, var) = (&host.org, user_var(host));
+    let member = call(provider(host).await.members(org).await, "members")?
         .iter()
-        .any(|member| member.username.eq_ignore_ascii_case(user));
+        .any(|member| member.username.eq_ignore_ascii_case(&host.user));
     if host.provider == "gitlab" {
         check(!member, || {
             format!("{var} is a member of {org}; set it to a user who isn't")
@@ -205,28 +205,15 @@ async fn ready(host: &Host) -> Result<(), String> {
         })?;
     }
     if host.provider == "github" {
-        github_ready(host).await?;
-    }
-    let access = call(
-        provider.effective_access(org, repo, user).await,
-        "effective_access",
-    )?;
-    let through = match host.provider {
-        "github" => "a team, the organization's base permission or an owner's role",
-        "gitlab" => "a parent group or a group the project is shared with",
-        _ => "a group, the repository's project or a workspace admin's role",
-    };
-    match access.filter(|access| !provider.covers(&Permission::Read, access)) {
-        Some(access) => Err(format!(
-            "{var} has {access} on {repo} already; take away what gives it ({through}), so it has read at most"
-        )),
-        None => Ok(()),
+        github_ready(host).await
+    } else {
+        Ok(())
     }
 }
 
-/// What only GitHub's own API says, with `JIT_LIVE_GITHUB_TOKEN`: whose token it is, whether the
-/// second account is an owner, and the organization's base permission. A GitHub App's token
-/// isn't at hand, so under one the access check in [`ready`] alone catches these.
+/// What only GitHub's own API says, with `JIT_LIVE_GITHUB_TOKEN`: whose token it is, and whether
+/// the second account is an owner. A GitHub App's token isn't at hand, so under one an owner has
+/// admin on the repository, and the repository tests skip.
 async fn github_ready(host: &Host) -> Result<(), String> {
     let Some((_, token)) = host
         .envs
@@ -255,16 +242,7 @@ async fn github_ready(host: &Host) -> Result<(), String> {
     .await?;
     check(membership["role"] != "admin", || {
         format!("JIT_LIVE_GITHUB_USER is an owner of {org}; make it a plain member")
-    })?;
-    // GitHub shows it to owners only. Without it, the access check catches a base permission
-    // above read...
-    let settings = github_get(token, "/orgs/{org}", &[("org", org)]).await?;
-    match settings["default_repository_permission"].as_str() {
-        Some(base @ ("write" | "admin")) => Err(format!(
-            "{org}'s base permission is {base}; set it to Read or No permission"
-        )),
-        _ => Ok(()),
-    }
+    })
 }
 
 async fn github_get(token: &str, path: &str, parameters: &[(&str, &str)]) -> Result<Value, String> {
@@ -435,13 +413,60 @@ async fn direct(host: &Host) -> Result<Option<Permission>, String> {
         .map(|access| access.permission))
 }
 
-async fn grant_and_check(host: &Host) -> Result<(), String> {
+async fn effective(host: &Host) -> Result<Option<Permission>, String> {
+    call(
+        provider(host)
+            .await
+            .effective_access(&host.org, &host.repo, &host.user)
+            .await,
+        "effective_access",
+    )
+}
+
+/// Take away the direct access an earlier run left, then find what the user still has on the
+/// repository, from what the test can't take away, and the level above it that the test grants:
+/// write, then maintain, then admin. `None`, after saying why, when they have admin already.
+async fn baseline(host: &Host) -> Result<Option<(Option<Permission>, Permission)>, String> {
+    revoke(host).await?;
+    let provider = provider(host).await;
+    let held = effective(host).await?;
+    // Bitbucket's write is maintain too...
+    let levels: &[Permission] = if host.provider == "bitbucket" {
+        &[Permission::Write, Permission::Admin]
+    } else {
+        &[Permission::Write, Permission::Maintain, Permission::Admin]
+    };
+    let through = match host.provider {
+        "github" => "a team or the organization's base permission",
+        "gitlab" => "a parent group or a group the project is shared with",
+        _ => "a group, the repository's project or a workspace admin's role",
+    };
+    let (name, var, repo) = (host.provider, user_var(host), &host.repo);
+    let above = levels.iter().find(|level| {
+        held.as_ref()
+            .is_none_or(|held| !provider.covers(held, level))
+    });
+    let Some(level) = above.cloned() else {
+        eprintln!(
+            "{name}: skipped, as {var} has admin on {repo} already, through {through}, and no level above it can be granted"
+        );
+        return Ok(None);
+    };
+    if let Some(held) = &held {
+        eprintln!(
+            "{name}: {var} has {held} on {repo} through {through}, which the test can't take away, so it grants {level}"
+        );
+    }
+    Ok(Some((held, level)))
+}
+
+async fn grant_and_check(host: &Host, level: &Permission) -> Result<(), String> {
     let provider = provider(host).await;
     let user = Subject::User(host.user.clone());
     for attempt in ["grant_repo", "grant_repo again"] {
         let receipt = call(
             provider
-                .grant_repo(&host.org, &host.repo, &user, &Permission::Write)
+                .grant_repo(&host.org, &host.repo, &user, level)
                 .await,
             attempt,
         )?;
@@ -450,21 +475,27 @@ async fn grant_and_check(host: &Host) -> Result<(), String> {
         })?;
     }
     let direct = direct(host).await?;
-    check(direct == Some(Permission::Write), || {
-        format!("{} has {direct:?} directly", host.user)
+    check(direct.as_ref() == Some(level), || {
+        format!("{} has {direct:?} directly, not {level}", host.user)
     })?;
-    let effective = call(
-        provider
-            .effective_access(&host.org, &host.repo, &host.user)
-            .await,
-        "effective_access",
-    )?;
+    let effective = effective(host).await?;
     check(
         effective
             .as_ref()
-            .is_some_and(|effective| provider.covers(effective, &Permission::Write)),
-        || format!("{} has {effective:?} in effect", host.user),
+            .is_some_and(|effective| provider.covers(effective, level)),
+        || format!("{} has {effective:?} in effect, not {level}", host.user),
     )
+}
+
+/// Check the user is back to what they had before the test gave them more.
+async fn back_to(host: &Host, held: Option<&Permission>) -> Result<(), String> {
+    let now = effective(host).await?;
+    check(now.as_ref() == held, || {
+        format!(
+            "{} has {now:?} in effect, not {held:?} as before",
+            host.user
+        )
+    })
 }
 
 /// Take the user's direct access away, and check it's gone.
@@ -486,7 +517,14 @@ async fn revoke(host: &Host) -> Result<(), String> {
 async fn repo_access(host: Host) {
     run(
         &host,
-        async |_| grant_and_check(&host).await,
+        async |_| {
+            let Some((held, level)) = baseline(&host).await? else {
+                return Ok(());
+            };
+            grant_and_check(&host, &level).await?;
+            revoke(&host).await?;
+            back_to(&host, held.as_ref()).await
+        },
         async || revoke(&host).await,
     )
     .await;
@@ -494,14 +532,14 @@ async fn repo_access(host: Host) {
 
 // Just-in-time access: a two-minute grant, which the scheduler's expiry task ends...
 
-async fn expiring_grant(host: &Host, app: &Application) -> Result<(), String> {
+async fn expiring_grant(host: &Host, app: &Application, level: &Permission) -> Result<(), String> {
     let jit = app.resolve::<Jit>().await;
     let grant = jit
         .grant(
             GrantRequest::new(host.provider, &host.org)
                 .repo(&host.repo)
                 .user(&host.user)
-                .permission(Permission::Write)
+                .permission(level.clone())
                 .expires_in(2.minutes())
                 .reason("laravel-jit's live tests")
                 .requester("live-tests"),
@@ -512,8 +550,8 @@ async fn expiring_grant(host: &Host, app: &Application) -> Result<(), String> {
         format!("the grant is {grant:?}")
     })?;
     let given = direct(host).await?;
-    check(given == Some(Permission::Write), || {
-        format!("{} has {given:?}, not write", host.user)
+    check(given.as_ref() == Some(level), || {
+        format!("{} has {given:?}, not {level}", host.user)
     })?;
 
     let left = grant.expires_at.as_second() - laravel::now().timestamp().as_second();
@@ -538,77 +576,159 @@ async fn expiring_grant(host: &Host, app: &Application) -> Result<(), String> {
 async fn expiry(host: Host) {
     run(
         &host,
-        async |app| expiring_grant(&host, app).await,
+        async |app| {
+            let Some((held, level)) = baseline(&host).await? else {
+                return Ok(());
+            };
+            expiring_grant(&host, app, &level).await?;
+            back_to(&host, held.as_ref()).await
+        },
         async || revoke(&host).await,
     )
     .await;
 }
 
-// The setup check against `client::fake()`, which `cargo test --all-features` runs...
+// The setup and the repository tests' levels against `client::fake()`, which `cargo test
+// --all-features` runs...
 
-#[laravel::test]
-async fn the_setup_check_names_the_fix() {
-    let host = Host {
+fn fake_host() -> Host {
+    Host {
         provider: "github",
         org: "acme".into(),
         repo: "api".into(),
         user: "octocat".into(),
         envs: vec![("GITHUB_TOKEN", "ghp_test".into())],
-    };
-    for (token_of, role, base, access, error) in [
-        ("ops", "member", "read", "read", None),
+    }
+}
+
+/// A fake GitHub where the token is `token_of`'s, `octocat` is in `acme` with `role`, or isn't
+/// for `None`, and `api` gives them `base` besides their direct role: `admin`, as an earlier run
+/// left it. A route it doesn't know gets a `599`.
+#[must_use = "the fake answers only while it's kept"]
+fn fake_github(
+    token_of: &'static str,
+    role: Option<&'static str>,
+    base: &'static str,
+) -> client::HttpFake {
+    let direct = Mutex::new(Some("admin".to_owned()));
+    client::fake().with("*", move |request: &client::Request| {
+        let path = request.url().trim_start_matches("https://api.github.com");
+        let mut direct = direct.lock().unwrap();
+        let body = match (request.method().as_str(), path) {
+            ("GET", "/orgs/acme/members?per_page=100") if role.is_some() => {
+                json!([{ "login": "octocat" }])
+            }
+            ("GET", "/orgs/acme/members?per_page=100") => json!([]),
+            ("GET", "/user") => json!({ "login": token_of }),
+            ("GET", "/orgs/acme/memberships/octocat") => json!({ "state": "active", "role": role }),
+            ("PUT", "/repos/acme/api/collaborators/octocat") => {
+                let sent: Value = request.json().unwrap();
+                // GitHub reads back `push` as `write`...
+                let role = match sent["permission"].as_str().unwrap() {
+                    "push" => "write",
+                    role => role,
+                };
+                *direct = Some(role.to_owned());
+                return client::response().status(204);
+            }
+            ("DELETE", "/repos/acme/api/collaborators/octocat") => {
+                *direct = None;
+                return client::response().status(204);
+            }
+            (
+                "GET",
+                "/repos/acme/api/invitations?per_page=100" | "/repos/acme/api/teams?per_page=100",
+            ) => json!([]),
+            ("GET", "/repos/acme/api/collaborators?affiliation=direct&per_page=100") => json!(
+                direct
+                    .iter()
+                    .map(|role| json!({ "login": "octocat", "role_name": role }))
+                    .collect::<Vec<_>>()
+            ),
+            // The highest role from every source, which the direct one is here when there is one...
+            ("GET", "/repos/acme/api/collaborators/octocat/permission") => {
+                json!({ "role_name": direct.as_deref().unwrap_or(base) })
+            }
+            (method, path) => {
+                return client::response()
+                    .status(599)
+                    .body(format!("no route for {method} {path}"));
+            }
+        };
+        client::response().json(body)
+    })
+}
+
+#[laravel::test]
+async fn the_setup_check_names_the_fix() {
+    let host = fake_host();
+    for (token_of, role, error) in [
+        ("ops", Some("member"), None),
+        (
+            "ops",
+            None,
+            Some("JIT_LIVE_GITHUB_USER isn't an active member of acme; add it as a plain member"),
+        ),
         (
             "octocat",
-            "admin",
-            "admin",
-            "admin",
+            Some("admin"),
             Some(
                 "JIT_LIVE_GITHUB_USER is octocat, the account JIT_LIVE_GITHUB_TOKEN belongs to; set it to a second account",
             ),
         ),
         (
             "ops",
-            "admin",
-            "read",
-            "admin",
+            Some("admin"),
             Some("JIT_LIVE_GITHUB_USER is an owner of acme; make it a plain member"),
-        ),
-        (
-            "ops",
-            "member",
-            "write",
-            "write",
-            Some("acme's base permission is write; set it to Read or No permission"),
-        ),
-        (
-            "ops",
-            "member",
-            "none",
-            "maintain",
-            Some(
-                "JIT_LIVE_GITHUB_USER has maintain on api already; take away what gives it (a team, the organization's base permission or an owner's role), so it has read at most",
-            ),
         ),
     ] {
         app(&host)
             .scope(async || {
-                // The revoke's `DELETE` and its list of invitations get `[]`...
-                let _fake = client::fake().with("*", move |request: &client::Request| {
-                    let path = request.url().trim_start_matches("https://api.github.com");
-                    client::response().json(match path {
-                        "/orgs/acme/members?per_page=100" => json!([{ "login": "octocat" }]),
-                        "/user" => json!({ "login": token_of }),
-                        "/orgs/acme/memberships/octocat" => {
-                            json!({ "state": "active", "role": role })
-                        }
-                        "/orgs/acme" => json!({ "default_repository_permission": base }),
-                        "/repos/acme/api/collaborators/octocat/permission" => {
-                            json!({ "role_name": access })
-                        }
-                        _ => json!([]),
-                    })
-                });
+                let http = fake_github(token_of, role, "write");
                 assert_eq!(ready(&host).await.err().as_deref(), error);
+                // The fake answered, so nothing reached GitHub...
+                assert_eq!(
+                    http.sent()[0].url(),
+                    "https://api.github.com/orgs/acme/members?per_page=100"
+                );
+            })
+            .await;
+    }
+}
+
+#[laravel::test]
+async fn the_repository_tests_grant_a_level_above_what_they_cant_take_away() {
+    let host = fake_host();
+    for (base, held, level) in [
+        ("none", None, Some(Permission::Write)),
+        ("read", Some(Permission::Read), Some(Permission::Write)),
+        ("write", Some(Permission::Write), Some(Permission::Maintain)),
+        (
+            "maintain",
+            Some(Permission::Maintain),
+            Some(Permission::Admin),
+        ),
+        ("admin", Some(Permission::Admin), None),
+    ] {
+        app(&host)
+            .scope(async || {
+                let http = fake_github("ops", Some("member"), base);
+                let found = baseline(&host).await.unwrap();
+                assert_eq!(found, level.clone().map(|level| (held.clone(), level)));
+                if let Some((held, level)) = found {
+                    grant_and_check(&host, &level).await.unwrap();
+                    revoke(&host).await.unwrap();
+                    back_to(&host, held.as_ref()).await.unwrap();
+                }
+                // The earlier run's direct admin went first, through the fake...
+                let first = &http.sent()[0];
+                assert_eq!(
+                    (first.method().as_str(), first.url()),
+                    (
+                        "DELETE",
+                        "https://api.github.com/repos/acme/api/collaborators/octocat"
+                    )
+                );
             })
             .await;
     }
