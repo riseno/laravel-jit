@@ -413,6 +413,8 @@ async fn a_rule_can_decide_which_grants_wait() {
 
 #[laravel::test(app = memory_app)]
 async fn a_grant_can_be_extended(app: Application) {
+    // The database keeps microseconds, and Linux's clock has nanoseconds...
+    app.freeze_second();
     let jit = jit(&app).await;
     let grant = jit.grant(request()).await.unwrap();
     let later = laravel::now().timestamp().checked_add(5.hours()).unwrap();
