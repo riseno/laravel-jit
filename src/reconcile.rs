@@ -56,9 +56,9 @@ impl Jit {
             // ponytail: one listing of the target per grant; cache them by target if there are many.
             let actual = held(&*provider, &grant).await?;
             let (expected, matches) = if grant.status == Status::Active {
-                let matches = actual
-                    .as_deref()
-                    .is_some_and(|actual| covers(&*provider, &grant, actual));
+                let matches = actual.as_deref().is_some_and(|actual| {
+                    covers(&*provider, &grant.target, actual, &grant.access())
+                });
                 (grant.access(), matches)
             } else {
                 (

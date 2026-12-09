@@ -124,6 +124,15 @@ impl GitHub {
         }
     }
 
+    /// Where a permission ranks on GitHub: the shared levels, with `moderate` between triage and
+    /// write. A custom role doesn't rank.
+    fn rank(permission: &Permission) -> Option<u8> {
+        match permission {
+            Permission::Native(role) if role == "moderate" => Some(25),
+            permission => permission.rank().map(|rank| rank * 10),
+        }
+    }
+
     fn request(&self, token: &str, method: Method, path: &str) -> PendingRequest {
         client::base_url(&self.url)
             .request(method, path)
@@ -160,7 +169,10 @@ impl GitHub {
             .url_parameters(parameters.to_vec())
             .query(query.to_vec())
             .query([("per_page", "100")]);
-        http::pages(NAME, first, |url| self.request(&token, Method::GET, url)).await
+        http::pages(NAME, first, |response| {
+            http::next_link(response).map(|url| self.request(&token, Method::GET, &url))
+        })
+        .await
     }
 
     /// The token for requests in `org`: the configured one, or the App installation's.
@@ -203,7 +215,7 @@ impl GitHub {
             token: String,
             expires_at: Timestamp,
         }
-        let issued: Issued = http::json(
+        let issued: Issued = http::token(
             NAME,
             self.request(
                 &jwt,
@@ -307,6 +319,13 @@ impl Provider for GitHub {
 
     fn capabilities(&self) -> &[Operation] {
         Self::CAPABILITIES
+    }
+
+    fn covers(&self, held: &Permission, wanted: &Permission) -> bool {
+        match (Self::rank(held), Self::rank(wanted)) {
+            (Some(held), Some(wanted)) => held >= wanted,
+            _ => held.covers(wanted),
+        }
     }
 
     async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {

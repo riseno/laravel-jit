@@ -471,3 +471,42 @@ async fn gitlab_supports_every_operation(_app: Application) {
             .all(|operation| gitlab.supports(operation))
     );
 }
+
+#[laravel::test(app = common::create)]
+async fn lists_follow_x_next_page_when_theres_no_link(_app: Application) {
+    let page = |id: u64, username: &str, next: &str| {
+        ok(json!([{ "id": id, "username": username, "access_level": 30 }]))
+            .header("x-next-page", next)
+    };
+    let http = client::fake().with(
+        "*",
+        routes(&[
+            (
+                "GET /api/v4/groups/acme/members?per_page=100",
+                page(1, "taylor", "2"),
+            ),
+            (
+                "GET /api/v4/groups/acme/members?per_page=100&page=2",
+                page(12, "octocat", "3"),
+            ),
+            // The last page's is blank...
+            (
+                "GET /api/v4/groups/acme/members?per_page=100&page=3",
+                page(13, "hubot", ""),
+            ),
+        ]),
+    );
+
+    let members = provider("gitlab").await.members("acme").await.unwrap();
+
+    let usernames: Vec<&str> = members
+        .iter()
+        .map(|member| member.username.as_str())
+        .collect();
+    assert_eq!(usernames, ["taylor", "octocat", "hubot"]);
+    assert_eq!(sent(&http).len(), 3);
+    assert!(
+        request(&http, "GET /api/v4/groups/acme/members?per_page=100&page=3")
+            .has_header("authorization", &format!("Bearer {GITLAB_TOKEN}"))
+    );
+}

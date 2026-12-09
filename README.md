@@ -12,7 +12,7 @@ Requires Rust 1.99 or newer and `laravel-rust` 0.3.0.
 - [Permissions](#permissions)
 - [Just-in-time access](#just-in-time-access)
 - [Writing a provider](#writing-a-provider)
-- [Testing](#testing)
+- [Testing](#testing): [Live tests](#live-tests)
 - [Trying it out](#trying-it-out)
 - [What isn't supported yet](#what-isnt-supported-yet)
 
@@ -64,7 +64,9 @@ Every provider shares this vocabulary:
 | Repository | Repository | Project, by path within the group | Repository slug, or `project:KEY` for a project's permissions |
 | User | Login | Username, or numeric user ID | Account ID, or `{UUID}` |
 
-Granting a permission a user or team already has isn't an error, and neither is removing access that's already gone. Lists follow every page. A `429` or `503` with `Retry-After` is retried when the wait fits in the request's minute, and a dropped connection, `502` or `504` is retried for requests that can't change anything twice. A spent rate limit fails with `Error::RateLimited` and its reset time, from GitHub's `X-RateLimit-*` or GitLab's `RateLimit-*` headers. Tokens travel in `Authorization` headers, which Laravel's HTTP client redacts, and paths that carry an email address or a Bitbucket account ID are sent with `redact_url`.
+Granting a permission a user or team already has isn't an error, and neither is removing access that's already gone. Lists follow every page, by the `Link` header, or GitLab's `X-Next-Page` when there's no link. A `429` or `503` with `Retry-After` is retried when the wait fits in the request's minute, and a dropped connection, `502` or `504` is retried for requests that can't change anything twice. A spent rate limit fails with `Error::RateLimited` and its reset time, from GitHub's `X-RateLimit-*` or GitLab's `RateLimit-*` headers. Other refusals fail with a typed error that says what went wrong: `Error::Unauthorized` for a `401`, `Forbidden` for a `403`, `NotFound` for a `404`, `Conflict` for a `409`, `Rejected` for a `422`, and `Api` with the status for the rest, each with the provider's message. `Error::is_status(code)` matches any of them.
+
+Tokens travel in `Authorization` headers, which Laravel's HTTP client redacts, and paths that carry an email address or a Bitbucket account ID are sent with `redact_url`. An access token's answer that can't be read, from a GitHub App's installation or a Bitbucket OAuth consumer, fails without quoting its body, so the token stays out of errors, logs and the audit log. A test captures every span and log line, at every level, through each provider's calls to check it.
 
 ### GitHub
 
@@ -118,7 +120,7 @@ BITBUCKET_CONSUMER_SECRET=   # the consumer's Secret
 BITBUCKET_TOKEN=
 ```
 
-Bitbucket documents only API tokens, which replaced app passwords, for reading and changing permissions. Give the token `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket` and `write:permission:bitbucket`, and `admin:project:bitbucket` for project permissions. An OAuth consumer trades its key and secret for an hour's access token through the client credentials grant, and its schema lists the `repository:admin` and `project:admin` scopes, but the permission endpoints' own descriptions name only API tokens. Bitbucket doesn't let access tokens read or change permissions at all.
+Bitbucket documents only API tokens, which replaced app passwords, for reading and changing permissions. Give the token `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`, and `admin:project:bitbucket` for project permissions. An OAuth consumer trades its key and secret for an hour's access token through the client credentials grant, and its schema lists the `repository:admin` and `project:admin` scopes, but the permission endpoints' own descriptions name only API tokens. Bitbucket doesn't let access tokens read or change permissions at all.
 
 API 2.0 has no endpoints to invite people, remove them from a workspace, or create groups and manage their members, so those operations fail with `Error::Unsupported`. A group can still be given access to a repository or a project.
 
@@ -158,7 +160,7 @@ What each built-in provider supports, as `Provider::capabilities()` and `jit:cap
 | `Admin` | `admin` | Owner (50) | `admin` |
 | Native | `moderate`, or a custom repository role's name | `minimal_access` (5), `guest` (10), `planner` (15), `security_manager` (25), or a number | `create-repo` on a project |
 
-Reading levels back gives the shared permission they map from, so GitLab's Reporter reads as `Read`, and Bitbucket's `write` as `Write`. GitHub's `read` and `write` read as `Read` and `Write`. GitLab ranks its native levels, so a Security Manager already has `Read`.
+Reading levels back gives the shared permission they map from, so GitLab's Reporter reads as `Read`, and Bitbucket's `write` as `Write`. GitHub's `read` and `write` read as `Read` and `Write`. GitLab ranks its native levels, so a Security Manager already has `Read`, and GitHub ranks its built-in `moderate` role between `Triage` and `Write`, so a writer can moderate already, and a grant of `moderate` to someone with `triage` puts `triage` back when it ends.
 
 A team grant makes its user a team maintainer for `Maintain` and `Admin`, and a member otherwise. On GitLab, a subgroup's member has Developer (30) and a maintainer Maintainer (40). Inviting with `Admin` makes a GitHub organization owner, and a GitLab invitation takes the role's access level.
 
@@ -190,6 +192,10 @@ pub async fn hotfix(jit: Inject<Jit>) -> laravel::Result<Grant> {
 Use `.team("oncall")` instead of `.repo(..)` for team membership, `.subject(Subject::Team(..))` to give a team access to a repository, and `.expires_at(timestamp)` for a fixed expiry. Without either, a grant lasts `JIT_DEFAULT_DURATION`. It must end within `JIT_MAX_DURATION`, and needs a reason and a requester.
 
 Before applying a grant, the crate reads the subject's direct access to the target. When they already have what the grant gives, nothing changes, and nothing changes when it ends either. Otherwise the grant records what they had, and ending it puts that back, or removes their access when they had none. Access through the organization, a parent team or another team isn't touched.
+
+Grants can overlap: two for the same subject on the same target share what the subject had before the first, and ending one leaves the strongest access the others still give. When a `write` grant ends while an `admin` one is active, the subject keeps `admin`, and when the `admin` one ends first, they drop to `write`, not to what they had before. Ending the last of them puts that back. The same goes for team roles.
+
+One change at a time applies or ends a subject's grants on a target, under a lock in the [cache](https://laravel.com/rust/docs/cache#atomic-locks), so a revoke and the expiry run at the same moment end the access once. A change waits up to 30 seconds for another, and fails with a `423` after that. Across servers, use a shared cache store, `database` or `redis`, as the scheduler's `on_one_runner` needs too.
 
 ### Approval
 
@@ -244,11 +250,33 @@ pub async fn deny(
 }
 ```
 
-The third argument is how the audit log names the approver. Nobody approves a grant they requested, a policy's denial responds as it does anywhere, and a grant that isn't pending, or ran out while it waited, is a `409`. Only an approved grant is applied.
+The third argument is how the audit log names the approver. Nobody approves a grant they requested, ignoring case and spaces, unless a rule says they may:
+
+```rust
+providers.add(
+    laravel_jit::JitServiceProvider::new()
+        .self_approval_when(|grant| grant.permission == laravel_jit::Permission::Read),
+);
+```
+
+A policy's denial responds as it does anywhere, and nothing changes. A grant that isn't pending, such as one that was denied, or one that ran out while it waited, is a `409`. Only an approved grant is applied, once: approving it again, as the same approver, while it's being applied or active returns it as it is.
 
 ### Expiry, extension and revocation
 
-The scheduler runs `Jit::expire` every minute, and `jit:expire` runs it now. It ends each active grant that has run out and withdraws each pending one. When the provider refuses to end a grant's access, the grant stays active with its error and attempts counted, the failure is logged and reported, and the next run tries again. Running it twice ends nothing twice.
+The scheduler runs `Jit::expire` every minute, and `jit:expire` runs it now. It ends each active grant that has run out and withdraws each pending one. When the provider refuses to end a grant's access, the grant stays active with its error and attempts counted, never `expired` while its access is still there, and the failure is logged and reported. A later run tries again: a minute later, then two, then four, doubling up to an hour. After `JIT_ALERT_AFTER` refusals in a row, a `GrantStuck` event with the grant is dispatched, once, for a listener to alert someone:
+
+```rust
+use laravel::event::Event;
+use laravel_jit::GrantStuck;
+
+Application::configure().with_events(|events, _| {
+    events.listen(async |stuck: Event<GrantStuck>| {
+        tracing::error!(grant = stuck.grant.id, error = stuck.grant.last_error, "JIT access is stuck");
+    });
+})
+```
+
+Running it twice, even at once on two servers, ends nothing twice.
 
 `Jit::extend_grant(id, expires_at, actor)` moves a pending or active grant's expiry, within `JIT_MAX_DURATION` of now. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is.
 
@@ -304,6 +332,7 @@ A listener's error is reported rather than returned, so it can't stop access fro
 | `JIT_DEFAULT_DURATION` | `60` | Minutes a grant lasts when it doesn't say |
 | `JIT_MAX_DURATION` | `1440` | The most minutes from now a grant may last |
 | `JIT_DRY_RUN` | `false` | Record changes without asking the providers |
+| `JIT_ALERT_AFTER` | `3` | Refusals in a row to end a grant's access before `GrantStuck` is dispatched |
 
 ## Writing a provider
 
@@ -411,6 +440,30 @@ async fn a_hotfix_grant_gives_write_access(app: Application) {
 ```
 
 Set `GITHUB_TOKEN` and the other credentials to any value in your test environment. To test grant logic without a host, register an in-memory provider like the demo's under a name of your own, and travel in time with `app.travel(..)` before calling `Jit::expire`.
+
+### Live tests
+
+`tests/live` runs the providers against real hosts, on throwaway accounts: per host, an invitation that's listed as pending and cancelled, a team that's created, joined, left and deleted, repository access that's granted, checked in effect and revoked, and a two-minute grant that the scheduler's own expiry task ends. Each team it creates is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when the test fails, along with leftovers from a run that crashed. Plain `cargo test` never builds it, and CI never runs it.
+
+Set up accounts you can lose, never your real organization:
+
+- **GitHub**: a new organization, a private repository in it, a second account that's a member of the organization without direct access to the repository, and an email address that isn't in the organization. Use a fine-grained token whose resource owner is the organization, with Organization **Members: Read and write** and Repository **Administration: Read and write** and **Metadata: Read** on the repository, from an organization owner. A classic token needs `admin:org` and `repo`. A GitHub App needs the same permissions, installed on the organization.
+- **GitLab**: a new group, a project in it, a second user who isn't a member of the group or the project, and an email address that isn't. Use a group access token with the Owner role, or an owner's personal access token, with the `api` scope.
+- **Bitbucket Cloud**: a new workspace, a repository in it, and a second account that's a member of the workspace without an explicit permission on the repository, by its Atlassian account ID. Use an Atlassian API token of a workspace admin, with `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`. API 2.0 can't invite people or manage groups, so Bitbucket runs the repository and grant tests only.
+
+| Host | Variables |
+| --- | --- |
+| GitHub | `JIT_LIVE_GITHUB_ORG`, `JIT_LIVE_GITHUB_REPO`, `JIT_LIVE_GITHUB_USER` (the second account's login), `JIT_LIVE_GITHUB_INVITEE` (the email address), and `JIT_LIVE_GITHUB_TOKEN`, or `JIT_LIVE_GITHUB_APP_ID` and `JIT_LIVE_GITHUB_APP_PRIVATE_KEY` with an optional `JIT_LIVE_GITHUB_APP_INSTALLATION_ID` |
+| GitLab | `JIT_LIVE_GITLAB_URL`, `JIT_LIVE_GITLAB_GROUP`, `JIT_LIVE_GITLAB_PROJECT` (its path in the group), `JIT_LIVE_GITLAB_USER` (the second user's username), `JIT_LIVE_GITLAB_INVITEE`, `JIT_LIVE_GITLAB_TOKEN` |
+| Bitbucket Cloud | `JIT_LIVE_BITBUCKET_WORKSPACE`, `JIT_LIVE_BITBUCKET_REPO`, `JIT_LIVE_BITBUCKET_USER` (the second account's ID), `JIT_LIVE_BITBUCKET_EMAIL` and `JIT_LIVE_BITBUCKET_API_TOKEN` |
+
+A test whose variables aren't set says which, and passes. To run it locally, export the variables, then:
+
+```shell
+cargo test --features live-tests --test live -- --ignored --test-threads=1 --nocapture
+```
+
+Add `github_`, `gitlab_` or `bitbucket_` after `--ignored` to run one host's. To run it from GitHub, add the variables as repository secrets under **Settings → Secrets and variables → Actions**, then run **Actions → Live → Run workflow**. The grant tests wait for their two minutes, so a run with every host takes about seven.
 
 ## Trying it out
 

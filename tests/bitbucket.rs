@@ -3,10 +3,16 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::{ok, provider, request, routes, sent, status};
-use laravel::http::client;
+use laravel::http::{Method, client};
 use laravel::testing::prelude::*;
-use laravel_jit::{Bitbucket, Error, Invitee, Operation, Permission, Subject, TeamRole, TeamSpec};
+use laravel_jit::{
+    Bitbucket, Error, GrantRequest, Invitee, Jit, Operation, Permission, Subject, TeamRole,
+    TeamSpec,
+};
+use serde_json::Value;
 
 const ACCOUNT: &str = "557058:2f6c2d1c-6b1a-4c3e-9a5b-0f5d1a2b3c4d";
 
@@ -303,4 +309,87 @@ async fn a_rate_limit_is_retried(_app: Application) {
     provider("bitbucket").await.members("acme").await.unwrap();
 
     http.assert_sent_count(2);
+}
+
+#[laravel::test(app = common::create)]
+async fn granting_a_permission_again_changes_nothing(app: Application) {
+    // ACCOUNT has write on `api` already, and on `web` what the grants give...
+    let held = Arc::new(Mutex::new(None::<String>));
+    let state = Arc::clone(&held);
+    let http = client::fake()
+        .with(
+            "api.bitbucket.org/2.0/repositories/acme/web/permissions-config/users*",
+            move |request: &client::Request| {
+                let mut held = state.lock().unwrap();
+                match *request.method() {
+                    Method::PUT => {
+                        let body: Value = request.json().unwrap();
+                        *held = body["permission"].as_str().map(str::to_owned);
+                        ok(body)
+                    }
+                    Method::DELETE => {
+                        *held = None;
+                        status(204)
+                    }
+                    _ => ok(json!({
+                        "values": held.iter().map(|permission| json!({
+                            "permission": permission,
+                            "user": { "account_id": ACCOUNT },
+                        })).collect::<Vec<_>>(),
+                    })),
+                }
+            },
+        )
+        .with(
+            "*",
+            routes(&[
+                (
+                    "GET /2.0/repositories/acme/api/permissions-config/users?pagelen=100",
+                    ok(json!({ "values": [{ "permission": "write", "user": { "account_id": ACCOUNT } }] })),
+                ),
+                ("GET /2.0/repositories/acme/api/permissions-config/groups?pagelen=100", ok(json!({ "values": [] }))),
+                ("GET /2.0/repositories/acme/web/permissions-config/groups?pagelen=100", ok(json!({ "values": [] }))),
+            ]),
+        );
+    let jit = app.resolve::<Jit>().await;
+    let grant = |repo: &str| {
+        jit.grant(
+            GrantRequest::new("bitbucket", "acme")
+                .repo(repo)
+                .user(ACCOUNT)
+                .permission(Permission::Write)
+                .reason("INC-4521")
+                .requester("taylor@example.com"),
+        )
+    };
+
+    let had = grant("api").await.unwrap();
+    let first = grant("web").await.unwrap();
+    let again = grant("web").await.unwrap();
+    assert!(had.preexisting);
+    assert!(!first.preexisting && !again.preexisting);
+    assert_eq!(held.lock().unwrap().as_deref(), Some("write"));
+
+    app.travel(2.hours());
+    assert_eq!(jit.expire().await.unwrap().expired.len(), 3);
+    assert_eq!(*held.lock().unwrap(), None);
+    // One change to give `web` and one to take it away, and none to `api`...
+    let changes: Vec<String> = sent(&http)
+        .into_iter()
+        .filter(|route| !route.starts_with("GET "))
+        .map(|route| {
+            route
+                .split("/permissions-config")
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            "PUT /2.0/repositories/acme/web",
+            "DELETE /2.0/repositories/acme/web"
+        ]
+    );
 }

@@ -27,6 +27,8 @@ pub struct JitServiceProvider {
     providers: Vec<(String, Factory)>,
     #[cfg(feature = "database")]
     approval: Option<crate::grants::ApprovalRule>,
+    #[cfg(feature = "database")]
+    self_approval: Option<crate::grants::SelfApprovalRule>,
 }
 
 impl JitServiceProvider {
@@ -92,6 +94,25 @@ impl JitServiceProvider {
         self.approval = Some(Arc::new(rule));
         self
     }
+
+    /// Let a grant's requester approve it when `rule` says so, as for a read-only grant. Without
+    /// a rule, nobody approves their own grant:
+    ///
+    /// ```no_run
+    /// use laravel_jit::{JitServiceProvider, Permission};
+    ///
+    /// let provider = JitServiceProvider::new()
+    ///     .self_approval_when(|grant| grant.permission == Permission::Read);
+    /// ```
+    #[cfg(feature = "database")]
+    #[must_use]
+    pub fn self_approval_when(
+        mut self,
+        rule: impl Fn(&crate::Grant) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.self_approval = Some(Arc::new(rule));
+        self
+    }
 }
 
 impl ServiceProvider for JitServiceProvider {
@@ -115,6 +136,7 @@ impl ServiceProvider for JitServiceProvider {
         #[cfg(feature = "database")]
         {
             jit.approval = self.approval.clone();
+            jit.self_approval = self.self_approval.clone();
         }
         app.instance(jit);
         console::register(app);

@@ -1,8 +1,10 @@
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
+use laravel::cache::{self, Lock, LockTimeout};
 use laravel::db::{self, FromRow, Values, col};
-use laravel::time::{Span, Timestamp};
+use laravel::time::{Span, Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{Action, Entry};
@@ -12,6 +14,9 @@ laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 /// Decides whether a grant waits for approval.
 pub(crate) type ApprovalRule = Arc<dyn Fn(&GrantRequest) -> bool + Send + Sync>;
+
+/// Decides whether a grant's requester may approve it.
+pub(crate) type SelfApprovalRule = Arc<dyn Fn(&Grant) -> bool + Send + Sync>;
 
 /// What a grant gives access to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -233,11 +238,12 @@ pub struct Grant {
     pub reason: String,
     pub requester: String,
     pub approver: Option<String>,
-    /// The subject's direct access to the target before the grant: the permission or team role
-    /// that ending the grant puts back. `None` when they had none, so ending it removes theirs.
+    /// The subject's direct access to the target before the grant, or before the other active
+    /// grants of theirs there when it applied: the permission or team role that ending the last
+    /// of them puts back. `None` when they had none, so ending it removes theirs.
     pub prior: Option<String>,
-    /// Whether the subject already had what the grant gives, so applying and ending it leave the
-    /// provider alone.
+    /// Whether the subject already had what the grant gives before any grant there, so applying
+    /// and ending it leave the provider alone.
     pub preexisting: bool,
     pub dry_run: bool,
     pub expires_at: Timestamp,
@@ -338,7 +344,9 @@ pub(crate) async fn transition(id: i64, from: &[Status], changes: Values) -> lar
     Ok(changed > 0)
 }
 
-/// The pending and active grants that have run out, oldest first.
+/// The pending and active grants that have run out, oldest first. One whose access the provider
+/// refused to end waits a minute after the first refusal, then twice as long after each, up to an
+/// hour.
 pub(crate) async fn due(now: Timestamp) -> laravel::Result<Vec<Grant>> {
     let statuses = [Status::Pending.as_str(), Status::Active.as_str()];
     Ok(db::table("jit_grants")
@@ -347,8 +355,36 @@ pub(crate) async fn due(now: Timestamp) -> laravel::Result<Vec<Grant>> {
         .get::<GrantRow>()
         .await?
         .into_iter()
-        .map(Into::into)
+        .map(Grant::from)
+        .filter(|grant| {
+            grant.attempts == 0
+                || grant
+                    .updated_at
+                    .checked_add(backoff(grant.attempts))
+                    .is_ok_and(|retry| retry <= now)
+        })
         .collect())
+}
+
+/// The wait after `attempts` refusals, less half a minute, so the scheduler's run a minute
+/// after the first refusal tries again.
+fn backoff(attempts: i64) -> Span {
+    let minutes = (1_i64 << (attempts - 1).clamp(0, 6)).min(60);
+    (minutes * 60 - 30).seconds()
+}
+
+/// How long a change waits for another one to the same access before it gives up.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The lock under which one change at a time applies or ends a subject's grants on a target, on
+/// every server that shares the cache store. It outlasts the provider's calls, which give up
+/// after a minute each.
+pub(crate) fn lock(grant: &Grant) -> laravel::Result<Lock> {
+    let name = format!(
+        "jit:{}:{}:{}:{}",
+        grant.provider, grant.org, grant.target, grant.subject
+    );
+    cache::lock(&name.to_lowercase(), Duration::from_secs(600))
 }
 
 /// The subject's direct access to the target now: their permission, or their role in the team.
@@ -369,14 +405,28 @@ pub(crate) async fn held(provider: &dyn Provider, grant: &Grant) -> crate::Resul
     })
 }
 
-/// Whether holding `held` gives what the grant does.
-pub(crate) fn covers(provider: &dyn Provider, grant: &Grant, held: &str) -> bool {
-    match &grant.target {
-        Target::Repo(_) => provider.covers(&held.into(), &grant.permission),
-        Target::Team(_) => held
-            .parse::<TeamRole>()
-            .is_ok_and(|role| role >= TeamRole::for_permission(&grant.permission)),
+/// Whether holding `held` on the target gives `wanted`: permissions, or team roles.
+pub(crate) fn covers(provider: &dyn Provider, target: &Target, held: &str, wanted: &str) -> bool {
+    match target {
+        Target::Repo(_) => provider.covers(&held.into(), &wanted.into()),
+        Target::Team(_) => matches!(
+            (held.parse::<TeamRole>(), wanted.parse::<TeamRole>()),
+            (Ok(held), Ok(wanted)) if held >= wanted
+        ),
     }
+}
+
+/// What the subject keeps once `grant` ends: the strongest of what they had before it and what
+/// their `others` grants on the target give. A level that doesn't rank against the one before
+/// it, such as a custom role, takes its place.
+fn remaining(provider: &dyn Provider, grant: &Grant, others: &[Grant]) -> Option<String> {
+    others
+        .iter()
+        .map(Grant::access)
+        .fold(grant.prior.clone(), |kept, access| match kept {
+            Some(kept) if covers(provider, &grant.target, &kept, &access) => Some(kept),
+            _ => Some(access),
+        })
 }
 
 /// Give the subject `access` on the target: a permission, or a team role.
@@ -522,43 +572,55 @@ impl Jit {
     }
 
     /// Apply a grant that's `applying`, and make it `active`, or `failed` when the provider
-    /// refuses.
+    /// refuses, or another change to the subject's access to the target holds it up too long.
     pub(crate) async fn apply(&self, grant: Grant, actor: &str) -> laravel::Result<Grant> {
+        let applied = lock(&grant)?
+            .block(WAIT)
+            .get(|| self.apply_locked(&grant, actor))
+            .await;
+        match applied {
+            Err(error) if error.is::<LockTimeout>() => {
+                self.fail(&grant, actor, error.to_string()).await?;
+                Err(error)
+            }
+            applied => applied,
+        }
+    }
+
+    async fn apply_locked(&self, grant: &Grant, actor: &str) -> laravel::Result<Grant> {
         let access = grant.access();
+        // What the subject holds now, what they held before this grant and those it joins,
+        // whether that gave what this one does, and the provider's receipt when it changed
+        // anything...
         let applied = if grant.dry_run {
-            Ok((None, false, None))
+            Ok((None, None, false, None))
         } else {
             let provider = self.provider(&grant.provider)?;
+            let others = self.overlapping(grant).await?;
             async {
-                let held = held(&*provider, &grant).await?;
-                if held
-                    .as_deref()
-                    .is_some_and(|held| covers(&*provider, &grant, held))
-                {
-                    return Ok((held, true, None));
+                let has = |level: &Option<String>| {
+                    level
+                        .as_deref()
+                        .is_some_and(|level| covers(&*provider, &grant.target, level, &access))
+                };
+                let held = held(&*provider, grant).await?;
+                let prior = others
+                    .first()
+                    .map_or_else(|| held.clone(), |other| other.prior.clone());
+                let preexisting = has(&prior);
+                if has(&held) {
+                    return Ok((held, prior, preexisting, None));
                 }
-                let receipt = give(&*provider, &grant, &access).await?;
-                Ok::<_, Error>((held, false, Some(receipt)))
+                let receipt = give(&*provider, grant, &access).await?;
+                Ok::<_, Error>((held, prior, preexisting, Some(receipt)))
             }
             .await
         };
 
-        let (prior, preexisting, receipt) = match applied {
+        let (held, prior, preexisting, receipt) = match applied {
             Ok(applied) => applied,
             Err(error) => {
-                let message = error.to_string();
-                transition(
-                    grant.id,
-                    &[Status::Applying],
-                    Values::new()
-                        .set("status", Status::Failed.as_str())
-                        .set("last_error", &message),
-                )
-                .await?;
-                Entry::of(&grant, Action::Failed, actor)
-                    .after(message)
-                    .record()
-                    .await?;
+                self.fail(grant, actor, error.to_string()).await?;
                 return Err(error.into());
             }
         };
@@ -572,44 +634,101 @@ impl Jit {
                 .set("applied_at", now()),
         )
         .await?;
-        let before = prior.clone().unwrap_or_else(|| "none".to_owned());
-        Entry::of(&grant, Action::Applied, actor)
+        let before = held.unwrap_or_else(|| "none".to_owned());
+        let changed = grant.dry_run || receipt.is_some();
+        Entry::of(grant, Action::Applied, actor)
             .before(before.clone())
-            .after(if preexisting { before } else { access })
+            .after(if changed { access } else { before })
             .response(receipt.and_then(|receipt| receipt.request_id.or(receipt.id)))
             .record()
             .await?;
         self.find_or_fail(grant.id).await
     }
 
-    /// End an active grant: put back the subject's prior access, or take theirs away. When the
-    /// provider refuses, the grant stays active with the error and another attempt counted, and
-    /// the inner result is the provider's error.
-    pub(crate) async fn end(
+    /// Mark a grant that couldn't be applied `failed`, with why.
+    async fn fail(&self, grant: &Grant, actor: &str, message: String) -> laravel::Result<()> {
+        transition(
+            grant.id,
+            &[Status::Applying],
+            Values::new()
+                .set("status", Status::Failed.as_str())
+                .set("last_error", &message),
+        )
+        .await?;
+        Entry::of(grant, Action::Failed, actor)
+            .after(message)
+            .record()
+            .await?;
+        Ok(())
+    }
+
+    /// The subject's other active grants on the grant's target, oldest first. Dry runs gave
+    /// nothing, so they're left out.
+    async fn overlapping(&self, grant: &Grant) -> laravel::Result<Vec<Grant>> {
+        // ponytail: reads every active grant; filter in SQL if there are thousands.
+        Ok(self
+            .grants(&[Status::Active])
+            .await?
+            .into_iter()
+            .rev()
+            .filter(|other| {
+                other.id != grant.id
+                    && !other.dry_run
+                    && other.provider == grant.provider
+                    && other.org == grant.org
+                    && other.target.kind() == grant.target.kind()
+                    && other
+                        .target
+                        .name()
+                        .eq_ignore_ascii_case(grant.target.name())
+                    && other.subject.is(&grant.subject)
+            })
+            .collect())
+    }
+
+    /// End grant `id`, under its lock, unless it isn't active anymore, which is `None`. What the
+    /// subject keeps is what they had before, or what another of their grants on the target
+    /// gives, or nothing. When the provider refuses, the grant stays active with the error and
+    /// another attempt counted, and the inner result is the provider's error.
+    pub(crate) async fn end_locked(
         &self,
-        grant: Grant,
+        id: i64,
         status: Status,
         actor: &str,
-    ) -> laravel::Result<crate::Result<Grant>> {
-        let ended = if grant.dry_run || grant.preexisting {
-            Ok(None)
+    ) -> laravel::Result<Option<crate::Result<Grant>>> {
+        let grant = self.find_or_fail(id).await?;
+        if grant.status != Status::Active {
+            return Ok(None);
+        }
+        let access = grant.access();
+        // What the subject keeps, whether that's what they have already, and the provider's
+        // receipt when it changed anything...
+        let ended = if grant.dry_run {
+            Ok((grant.prior.clone(), false, None))
         } else {
-            async {
-                let provider = self.provider(&grant.provider)?;
-                match &grant.prior {
-                    Some(prior) => give(&*provider, &grant, prior).await,
+            let provider = self.provider(&grant.provider)?;
+            let others = self.overlapping(&grant).await?;
+            let kept = remaining(&*provider, &grant, &others);
+            if grant.preexisting
+                || kept
+                    .as_deref()
+                    .is_some_and(|kept| covers(&*provider, &grant.target, kept, &access))
+            {
+                Ok((kept, true, None))
+            } else {
+                let receipt = match &kept {
+                    Some(kept) => give(&*provider, &grant, kept).await,
                     None => take(&*provider, &grant).await,
-                }
+                };
+                receipt.map(|receipt| (kept, false, Some(receipt)))
             }
-            .await
-            .map(Some)
         };
-        let receipt = match ended {
-            Ok(receipt) => receipt,
+        let (kept, unchanged, receipt) = match ended {
+            Ok(ended) => ended,
             Err(error) => {
                 let message = error.to_string();
                 db::table("jit_grants")
-                    .filter(col("id").eq(grant.id))
+                    .filter(col("id").eq(id))
                     .update(
                         Values::new()
                             .set("attempts", col("attempts") + 1)
@@ -618,16 +737,17 @@ impl Jit {
                     )
                     .await?;
                 Entry::of(&grant, Action::Failed, actor)
-                    .before(grant.access())
+                    .before(access)
                     .after(message)
                     .record()
                     .await?;
-                return Ok(Err(error));
+                crate::scheduler::alert(self.find_or_fail(id).await?).await;
+                return Ok(Some(Err(error)));
             }
         };
 
         let ended = transition(
-            grant.id,
+            id,
             &[Status::Active],
             Values::new()
                 .set("status", status.as_str())
@@ -639,20 +759,15 @@ impl Jit {
                 Status::Expired => Action::Expired,
                 _ => Action::Revoked,
             };
-            let unchanged = grant.preexisting;
-            let after = grant.prior.clone().unwrap_or_else(|| "none".to_owned());
+            let after = kept.unwrap_or_else(|| "none".to_owned());
             Entry::of(&grant, action, actor)
-                .before(if unchanged {
-                    after.clone()
-                } else {
-                    grant.access()
-                })
+                .before(if unchanged { after.clone() } else { access })
                 .after(after)
                 .response(receipt.and_then(|receipt| receipt.request_id.or(receipt.id)))
                 .record()
                 .await?;
         }
-        Ok(Ok(self.find_or_fail(grant.id).await?))
+        Ok(Some(Ok(self.find_or_fail(id).await?)))
     }
 
     /// A grant by its ID.
@@ -743,7 +858,16 @@ impl Jit {
     pub async fn revoke(&self, id: i64, actor: &str) -> laravel::Result<Grant> {
         let grant = self.find_or_fail(id).await?;
         match grant.status {
-            Status::Active => Ok(self.end(grant, Status::Revoked, actor).await??),
+            Status::Active => {
+                let ended = lock(&grant)?
+                    .block(WAIT)
+                    .get(|| self.end_locked(id, Status::Revoked, actor))
+                    .await?;
+                match ended {
+                    Some(ended) => Ok(ended?),
+                    None => self.find_or_fail(id).await,
+                }
+            }
             Status::Pending => {
                 let withdrawn = transition(
                     id,

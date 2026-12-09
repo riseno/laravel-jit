@@ -4,8 +4,8 @@ use laravel::schedule::Schedule;
 use serde::Serialize;
 
 use crate::audit::{Action, Entry};
-use crate::grants::{Status, abort, due, now, transition};
-use crate::{Grant, Jit};
+use crate::grants::{Status, abort, due, lock, now, transition};
+use crate::{Grant, Jit, JitConfig};
 
 /// Who the audit log says ended a grant that ran out.
 pub const SCHEDULER: &str = "scheduler";
@@ -25,8 +25,10 @@ impl Jit {
     /// a pending one is withdrawn. The scheduler runs this every minute, and `jit:expire` runs it
     /// now.
     ///
-    /// Running it twice ends nothing twice, and a grant whose access the provider refuses to end
-    /// stays active, with its error and its attempts counted, for the next run.
+    /// Running it twice, even at once, ends nothing twice, and a grant whose access the provider
+    /// refuses to end stays active, with its error and its attempts counted, for a later run: a
+    /// minute later, then twice as long after each refusal, up to an hour. After
+    /// `JIT_ALERT_AFTER` refusals, [`GrantStuck`] is dispatched.
     ///
     /// # Errors
     ///
@@ -54,15 +56,57 @@ impl Jit {
                 }
                 continue;
             }
-            match self.end(grant.clone(), Status::Expired, SCHEDULER).await? {
-                Ok(ended) => expiry.expired.push(ended),
-                Err(error) => {
+            // A grant whose access is changing elsewhere is left for the next run...
+            let ended = lock(&grant)?
+                .get(|| self.end_locked(grant.id, Status::Expired, SCHEDULER))
+                .await?
+                .flatten();
+            match ended {
+                None => {}
+                Some(Ok(ended)) => expiry.expired.push(ended),
+                Some(Err(error)) => {
                     tracing::warn!(grant = grant.id, %error, "A grant that ran out couldn't be ended");
                     expiry.failed.push((grant, error.to_string()));
                 }
             }
         }
         Ok(expiry)
+    }
+}
+
+/// A grant whose access the provider has refused to end `JIT_ALERT_AFTER` times in a row,
+/// dispatched once as an event so a listener can alert someone. The grant stays active, with
+/// its attempts and last error, and later runs keep trying.
+///
+/// ```no_run
+/// use laravel::event::Event;
+/// use laravel_jit::GrantStuck;
+///
+/// laravel::Application::configure().with_events(|events, _| {
+///     events.listen(async |stuck: Event<GrantStuck>| {
+///         tracing::error!(grant = stuck.grant.id, error = stuck.grant.last_error, "JIT access is stuck");
+///     });
+/// });
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GrantStuck {
+    pub grant: Grant,
+}
+
+/// Log and dispatch [`GrantStuck`] when the grant's latest refusal is the `JIT_ALERT_AFTER`th.
+pub(crate) async fn alert(grant: Grant) {
+    let after = laravel::config().section::<JitConfig>().alert_after;
+    if grant.attempts != i64::from(after) {
+        return;
+    }
+    tracing::error!(
+        grant = grant.id,
+        attempts = grant.attempts,
+        error = grant.last_error,
+        "A grant's access couldn't be ended"
+    );
+    if let Err(error) = laravel::event::dispatch(GrantStuck { grant }).await {
+        laravel::report(error);
     }
 }
 

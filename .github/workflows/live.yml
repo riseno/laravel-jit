@@ -1,0 +1,43 @@
+name: Live
+
+# The live suite in tests/live, against the throwaway accounts that the repository's secrets
+# name. Only by hand, from Actions → Live → Run workflow. A host whose secrets aren't set is
+# skipped, and says which are missing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # One test at a time, as a host's tests share its repository and user.
+      - run: cargo test --features live-tests --test live -- --ignored --test-threads=1 --nocapture
+        env:
+          JIT_LIVE_GITHUB_ORG: ${{ secrets.JIT_LIVE_GITHUB_ORG }}
+          JIT_LIVE_GITHUB_REPO: ${{ secrets.JIT_LIVE_GITHUB_REPO }}
+          JIT_LIVE_GITHUB_USER: ${{ secrets.JIT_LIVE_GITHUB_USER }}
+          JIT_LIVE_GITHUB_INVITEE: ${{ secrets.JIT_LIVE_GITHUB_INVITEE }}
+          JIT_LIVE_GITHUB_TOKEN: ${{ secrets.JIT_LIVE_GITHUB_TOKEN }}
+          JIT_LIVE_GITHUB_APP_ID: ${{ secrets.JIT_LIVE_GITHUB_APP_ID }}
+          JIT_LIVE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.JIT_LIVE_GITHUB_APP_PRIVATE_KEY }}
+          JIT_LIVE_GITHUB_APP_INSTALLATION_ID: ${{ secrets.JIT_LIVE_GITHUB_APP_INSTALLATION_ID }}
+          JIT_LIVE_GITLAB_URL: ${{ secrets.JIT_LIVE_GITLAB_URL }}
+          JIT_LIVE_GITLAB_GROUP: ${{ secrets.JIT_LIVE_GITLAB_GROUP }}
+          JIT_LIVE_GITLAB_PROJECT: ${{ secrets.JIT_LIVE_GITLAB_PROJECT }}
+          JIT_LIVE_GITLAB_USER: ${{ secrets.JIT_LIVE_GITLAB_USER }}
+          JIT_LIVE_GITLAB_INVITEE: ${{ secrets.JIT_LIVE_GITLAB_INVITEE }}
+          JIT_LIVE_GITLAB_TOKEN: ${{ secrets.JIT_LIVE_GITLAB_TOKEN }}
+          JIT_LIVE_BITBUCKET_WORKSPACE: ${{ secrets.JIT_LIVE_BITBUCKET_WORKSPACE }}
+          JIT_LIVE_BITBUCKET_REPO: ${{ secrets.JIT_LIVE_BITBUCKET_REPO }}
+          JIT_LIVE_BITBUCKET_USER: ${{ secrets.JIT_LIVE_BITBUCKET_USER }}
+          JIT_LIVE_BITBUCKET_EMAIL: ${{ secrets.JIT_LIVE_BITBUCKET_EMAIL }}
+          JIT_LIVE_BITBUCKET_API_TOKEN: ${{ secrets.JIT_LIVE_BITBUCKET_API_TOKEN }}

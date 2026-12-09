@@ -120,12 +120,24 @@ impl GitLab {
             .url_parameters(parameters.to_vec()))
     }
 
+    /// Every page, by the `Link` header's next page, or else by `X-Next-Page`, which GitLab sends
+    /// alone behind some proxies.
     async fn list(&self, path: &str, parameters: &[(&str, &str)]) -> Result<Vec<Value>> {
         let first = self
             .api(Method::GET, path, parameters)?
             .query([("per_page", "100")]);
-        let next = self.request(Method::GET, "/")?;
-        http::pages(NAME, first, |url| next.get(url)).await
+        let link = self.request(Method::GET, "/")?;
+        http::pages(NAME, first.clone(), |response| {
+            match http::next_link(response) {
+                Some(url) => Some(link.get(url)),
+                None => response
+                    .header("x-next-page")
+                    .map(str::trim)
+                    .filter(|page| !page.is_empty())
+                    .map(|page| first.clone().query([("page", page)])),
+            }
+        })
+        .await
     }
 
     /// A user's ID: the number itself, or the ID of the user with this username.

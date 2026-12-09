@@ -39,7 +39,32 @@ pub enum Error {
         provider: String,
         reset_at: Option<Timestamp>,
     },
-    /// The provider refused the request.
+    /// The provider didn't accept the credentials, a `401`: the token is wrong, expired or
+    /// revoked.
+    #[error("{provider} didn't accept the credentials (401): {message}")]
+    #[status(502)]
+    Unauthorized { provider: String, message: String },
+    /// The credentials lack a permission, scope or role the request needs, a `403`.
+    #[error(
+        "{provider} refused the request, as the credentials lack a permission it needs (403): {message}"
+    )]
+    #[status(502)]
+    Forbidden { provider: String, message: String },
+    /// The organization, repository, team or user isn't there, or the credentials can't see it,
+    /// a `404`.
+    #[error("{provider} found nothing there, or the credentials can't see it (404): {message}")]
+    #[status(404)]
+    NotFound { provider: String, message: String },
+    /// The request conflicts with what's there, a `409`.
+    #[error("{provider} refused the request, as it conflicts with what's there (409): {message}")]
+    #[status(409)]
+    Conflict { provider: String, message: String },
+    /// The provider refused what the request asked for, a `422`, such as a permission it can't
+    /// give this subject.
+    #[error("{provider} refused what the request asked for (422): {message}")]
+    #[status(422)]
+    Rejected { provider: String, message: String },
+    /// The provider refused the request with another status.
     #[error("{provider} answered {status}: {message}")]
     #[status(502)]
     Api {
@@ -60,7 +85,15 @@ impl Error {
     /// Whether this is the provider's answer with this HTTP status.
     #[must_use]
     pub fn is_status(&self, code: u16) -> bool {
-        matches!(self, Self::Api { status, .. } if *status == code)
+        match self {
+            Self::Unauthorized { .. } => code == 401,
+            Self::Forbidden { .. } => code == 403,
+            Self::NotFound { .. } => code == 404,
+            Self::Conflict { .. } => code == 409,
+            Self::Rejected { .. } => code == 422,
+            Self::Api { status, .. } => *status == code,
+            _ => false,
+        }
     }
 }
 

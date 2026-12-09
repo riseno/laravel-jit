@@ -71,4 +71,4 @@ pub use grants::{Grant, GrantRequest, Status, Target};
 #[cfg(feature = "database")]
 pub use reconcile::Drift;
 #[cfg(feature = "database")]
-pub use scheduler::{Expiry, SCHEDULER};
+pub use scheduler::{Expiry, GrantStuck, SCHEDULER};

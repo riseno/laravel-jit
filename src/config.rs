@@ -19,6 +19,10 @@ pub struct JitConfig {
     /// read from `JIT_DRY_RUN`.
     #[env("JIT_DRY_RUN", default = false)]
     pub dry_run: bool,
+    /// How many refusals in a row to end a grant's access raise
+    /// [`GrantStuck`](crate::GrantStuck), read from `JIT_ALERT_AFTER`.
+    #[env("JIT_ALERT_AFTER", default = 3)]
+    pub alert_after: u32,
     /// Who gets an email when a grant waits for approval, read from `JIT_APPROVERS`, as in
     /// `security@example.com,lead@example.com`.
     #[env("JIT_APPROVERS", separator = ",")]

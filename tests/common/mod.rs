@@ -82,7 +82,7 @@ pub fn route_of(request: &Request) -> String {
 /// and anything else with `599`, so a test sees a request it didn't expect.
 pub fn routes(
     routes: &[(&str, FakeResponse)],
-) -> impl Fn(&Request) -> FakeResponse + Send + Sync + 'static {
+) -> impl Fn(&Request) -> FakeResponse + Send + Sync + use<> {
     let routes: Vec<(String, FakeResponse)> = routes
         .iter()
         .map(|(route, response)| ((*route).to_owned(), response.clone()))
@@ -111,4 +111,15 @@ pub fn request(http: &client::HttpFake, route: &str) -> Request {
         .rev()
         .find(|request| route_of(request) == route)
         .unwrap_or_else(|| panic!("nothing was sent to {route}: {:?}", sent(http)))
+}
+
+/// A throwaway RSA key from `openssl`, PKCS #1 from LibreSSL or PKCS #8 from OpenSSL 3, so no
+/// private key sits in the repository.
+pub fn rsa_key() -> String {
+    let output = std::process::Command::new("openssl")
+        .args(["genrsa", "2048"])
+        .output()
+        .expect("openssl makes the test's RSA key");
+    assert!(output.status.success(), "openssl genrsa failed");
+    String::from_utf8(output.stdout).unwrap()
 }

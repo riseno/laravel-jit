@@ -5,7 +5,10 @@ mod common;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use common::{GITHUB_TOKEN, answer, ok, provider, request, routes, sent, status};
+use common::{
+    GITHUB_TOKEN, answer, ok, provider, request, request as request_to, routes, rsa_key, sent,
+    status,
+};
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_jit::{
@@ -219,6 +222,7 @@ async fn teams_and_their_members(_app: Application) {
         .await
         .unwrap();
     assert_eq!(created.id, "7");
+    // API version 2026-03-10 removed the team's `permission`, so none is sent...
     assert_eq!(
         body(&request(&http, "POST /orgs/acme/teams")),
         json!({
@@ -488,17 +492,6 @@ async fn without_credentials_it_says_what_to_set() {
     .await;
 }
 
-/// A throwaway RSA key from `openssl`, PKCS #1 from LibreSSL or PKCS #8 from OpenSSL 3, so no
-/// private key sits in the repository.
-fn rsa_key() -> String {
-    let output = std::process::Command::new("openssl")
-        .args(["genrsa", "2048"])
-        .output()
-        .expect("openssl makes the test's RSA key");
-    assert!(output.status.success(), "openssl genrsa failed");
-    String::from_utf8(output.stdout).unwrap()
-}
-
 fn key_pair(pem: &str) -> RsaKeyPair {
     let der = STANDARD
         .decode(
@@ -640,4 +633,59 @@ async fn a_hotfix_grant_gives_write_access(app: Application) {
 
     assert_eq!(grant.status, Status::Active);
     http.assert_sent(|request| request.method() == "PUT" && request.data()["permission"] == "push");
+}
+
+/// GitHub's `moderate` role, in API version 2026-03-10's docs: between triage and write.
+#[laravel::test(app = common::create)]
+async fn moderate_ranks_between_triage_and_write(app: Application) {
+    let github = provider("github").await;
+    let moderate = Permission::Native("moderate".into());
+    assert!(github.covers(&moderate, &Permission::Triage));
+    assert!(!github.covers(&moderate, &Permission::Write));
+    assert!(github.covers(&Permission::Write, &moderate));
+    assert!(!github.covers(&Permission::Triage, &moderate));
+    assert!(!github.covers(&Permission::Native("security-manager".into()), &moderate));
+
+    let http = client::fake().with(
+        "*",
+        routes(&[
+            (
+                "GET /repos/acme/api/collaborators?affiliation=direct&per_page=100",
+                ok(json!([
+                    { "login": "pusher", "role_name": "write" },
+                    { "login": "triager", "role_name": "triage" },
+                ])),
+            ),
+            ("GET /repos/acme/api/teams?per_page=100", ok(json!([]))),
+            ("PUT /repos/acme/api/collaborators/triager", status(204)),
+        ]),
+    );
+    let jit = app.resolve::<Jit>().await;
+    let request = |user: &str| {
+        GrantRequest::new("github", "acme")
+            .repo("api")
+            .user(user)
+            .permission(moderate.clone())
+            .reason("Moderate the launch discussion")
+            .requester("taylor@example.com")
+    };
+
+    // A writer can moderate already, so nothing is sent for them...
+    assert!(jit.grant(request("pusher")).await.unwrap().preexisting);
+    let raised = jit.grant(request("triager")).await.unwrap();
+    assert_eq!(raised.prior.as_deref(), Some("triage"));
+    let put = request_to(&http, "PUT /repos/acme/api/collaborators/triager");
+    assert_eq!(body(&put), json!({ "permission": "moderate" }));
+    assert!(put.has_header("x-github-api-version", "2026-03-10"));
+
+    app.travel(2.hours());
+    jit.expire().await.unwrap();
+    assert_eq!(
+        body(&request_to(
+            &http,
+            "PUT /repos/acme/api/collaborators/triager"
+        )),
+        json!({ "permission": "triage" })
+    );
+    assert!(!sent(&http).iter().any(|route| route.contains("pusher")));
 }

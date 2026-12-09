@@ -149,7 +149,7 @@ impl Bitbucket {
             access_token: String,
             expires_in: i64,
         }
-        let issued: Issued = http::json(
+        let issued: Issued = http::token(
             NAME,
             client::post(TOKEN_URL)
                 .basic_auth(key, secret)

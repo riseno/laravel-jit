@@ -37,6 +37,21 @@ pub(crate) async fn json<T: DeserializeOwned>(
     decode(provider, &response)
 }
 
+#[cfg(any(feature = "github", feature = "bitbucket"))]
+/// Send a request for an access token and read its JSON. An answer that can't be read fails
+/// without its body, which holds the token, so the token stays out of errors and logs.
+pub(crate) async fn token<T: DeserializeOwned>(
+    provider: &str,
+    request: PendingRequest,
+) -> Result<T> {
+    let response = send(provider, request).await?;
+    response.json().map_err(|_| Error::Api {
+        provider: provider.to_owned(),
+        status: response.status().as_u16(),
+        message: "its access token's answer can't be read".to_owned(),
+    })
+}
+
 pub(crate) fn decode<T: DeserializeOwned>(provider: &str, response: &Response) -> Result<T> {
     response.json().map_err(|source| Error::Http {
         provider: provider.to_owned(),
@@ -45,20 +60,20 @@ pub(crate) fn decode<T: DeserializeOwned>(provider: &str, response: &Response) -
 }
 
 #[cfg(any(feature = "github", feature = "gitlab"))]
-/// Every page of a list that links to the next page in a `Link` header, as GitHub's and GitLab's
-/// do. `next` builds the request for a page's URL.
+/// Every page of a list. `next` builds the request for the page after a page's response, as from
+/// its `Link` header, or `None` after the last.
 pub(crate) async fn pages<T: DeserializeOwned>(
     provider: &str,
     first: PendingRequest,
-    next: impl Fn(&str) -> PendingRequest,
+    next: impl Fn(&Response) -> Option<PendingRequest>,
 ) -> Result<Vec<T>> {
     let mut items = Vec::new();
     let mut request = first;
     loop {
         let response = send(provider, request).await?;
         items.extend(decode::<Vec<T>>(provider, &response)?);
-        match next_link(&response) {
-            Some(url) => request = next(&url),
+        match next(&response) {
+            Some(after) => request = after,
             None => return Ok(items),
         }
     }
@@ -127,7 +142,7 @@ pub(crate) fn gone(result: Result<Response>) -> Result<Receipt> {
 /// Whether the provider refused a change because it's already made, as GitHub's "already a part of
 /// this organization" and GitLab's "Member already exists" say.
 pub(crate) fn already(error: &Error) -> bool {
-    matches!(error, Error::Api { status: 409 | 422, message, .. } if message.contains("already"))
+    matches!(error, Error::Conflict { message, .. } | Error::Rejected { message, .. } if message.contains("already"))
 }
 
 fn retryable(error: &client::Error, idempotent: bool) -> bool {
@@ -160,10 +175,18 @@ fn failure(provider: &str, error: client::Error) -> Error {
         };
     }
 
-    Error::Api {
-        provider: provider.to_owned(),
-        status,
-        message: message(response),
+    let (provider, message) = (provider.to_owned(), message(response));
+    match status {
+        401 => Error::Unauthorized { provider, message },
+        403 => Error::Forbidden { provider, message },
+        404 => Error::NotFound { provider, message },
+        409 => Error::Conflict { provider, message },
+        422 => Error::Rejected { provider, message },
+        status => Error::Api {
+            provider,
+            status,
+            message,
+        },
     }
 }
 

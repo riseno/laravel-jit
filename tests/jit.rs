@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Memory, answer, ok, provider, routes, status};
+use laravel::auth::Access;
 use laravel::event;
 use laravel::http::{Method, client};
 use laravel::notification;
 use laravel::testing::prelude::*;
 use laravel_jit::{
-    Action, ApprovalRequested, AuditEntry, Grant, GrantRequest, Invitee, Jit, JitServiceProvider,
-    Permission, Provider, Status, Subject, TeamRole,
+    Action, ApprovalRequested, AuditEntry, Grant, GrantRequest, GrantStuck, Invitee, Jit,
+    JitServiceProvider, Permission, Provider, SCHEDULER, Status, Subject, TeamRole,
 };
 
 fn memory_app() -> Application {
@@ -42,6 +43,10 @@ struct GrantPolicy;
 impl GrantPolicy {
     fn approve(lead: &Lead, _grant: &Grant) -> bool {
         lead.may_approve
+    }
+
+    async fn frozen(_lead: &Lead, _grant: &Grant) -> Access {
+        Access::deny("Approvals are frozen for the release.")
     }
 }
 
@@ -321,11 +326,26 @@ async fn a_grant_can_wait_for_an_approver(app: Application) {
         [Action::Requested, Action::Approved, Action::Applied]
     );
 
+    // Approving it again changes nothing, and someone else can't...
     let again = jit
         .approve(grant.id, &LEAD, "lead@example.com", GrantPolicy::approve)
         .await
+        .unwrap();
+    assert_eq!(again, approved);
+    let other = jit
+        .approve(
+            grant.id,
+            &LEAD,
+            "security@example.com",
+            GrantPolicy::approve,
+        )
+        .await
         .unwrap_err();
-    assert_eq!(status_of(&again), 409);
+    assert_eq!(status_of(&other), 409);
+    assert_eq!(
+        actions(&jit, grant.id).await,
+        [Action::Requested, Action::Approved, Action::Applied]
+    );
 }
 
 #[laravel::test(app = approval_app)]
@@ -640,6 +660,8 @@ async fn a_failure_to_end_access_is_retried_by_the_next_run(app: Application) {
     assert_eq!(failed.attempts, 1);
     assert!(failed.last_error.unwrap().contains("Server Error"));
 
+    // The scheduler's next run, a minute later...
+    app.travel(1.minute());
     let second = jit.expire().await.unwrap();
     assert_eq!(second.expired.len(), 1);
     assert!(second.failed.is_empty());
@@ -746,4 +768,607 @@ async fn reconcile_reports_where_the_provider_disagrees(app: Application) {
             (lingering.id, "none", "write")
         ]
     );
+}
+
+// Overlapping grants: two grants for the same subject on the same target...
+
+async fn give(repo: &str, user: &str, permission: Permission) {
+    memory()
+        .await
+        .grant_repo("acme", repo, &Subject::User(user.into()), &permission)
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = memory_app)]
+async fn an_overlapping_grant_keeps_the_access_it_gives_when_the_other_ends(app: Application) {
+    let jit = jit(&app).await;
+    let first = jit.grant(request().expires_in(1.hour())).await.unwrap();
+    let second = jit.grant(request().expires_in(2.hours())).await.unwrap();
+
+    app.travel(61.minutes());
+    let expiry = jit.expire().await.unwrap();
+    assert_eq!(expiry.expired[0].id, first.id);
+    assert_eq!(access("api", "octocat").await, Some(Permission::Write));
+
+    app.travel(1.hour());
+    assert_eq!(jit.expire().await.unwrap().expired[0].id, second.id);
+    assert_eq!(access("api", "octocat").await, None);
+}
+
+#[laravel::test(app = memory_app)]
+async fn a_higher_overlapping_grant_falls_back_to_the_other_grants_level(app: Application) {
+    let jit = jit(&app).await;
+    give("api", "octocat", Permission::Read).await;
+    give("web", "octocat", Permission::Read).await;
+
+    // The higher grant first, ending first...
+    jit.grant(request().permission(Permission::Admin).expires_in(1.hour()))
+        .await
+        .unwrap();
+    jit.grant(request().expires_in(2.hours())).await.unwrap();
+    // ...and the lower grant first, ending first.
+    jit.grant(request().repo("web").expires_in(1.hour()))
+        .await
+        .unwrap();
+    jit.grant(
+        request()
+            .repo("web")
+            .permission(Permission::Admin)
+            .expires_in(2.hours()),
+    )
+    .await
+    .unwrap();
+
+    app.travel(61.minutes());
+    jit.expire().await.unwrap();
+    assert_eq!(access("api", "octocat").await, Some(Permission::Write));
+    assert_eq!(access("web", "octocat").await, Some(Permission::Admin));
+
+    app.travel(1.hour());
+    jit.expire().await.unwrap();
+    assert_eq!(access("api", "octocat").await, Some(Permission::Read));
+    assert_eq!(access("web", "octocat").await, Some(Permission::Read));
+}
+
+#[laravel::test(app = memory_app)]
+async fn overlapping_team_grants_keep_the_role_the_other_gives(app: Application) {
+    let jit = jit(&app).await;
+    let team = |user: &str, permission: Permission, hours: i64| {
+        GrantRequest::new("memory", "acme")
+            .team("oncall")
+            .user(user)
+            .permission(permission)
+            .expires_in(hours.hours())
+            .reason("On call this week")
+            .requester("taylor@example.com")
+    };
+    // A maintainer until the first hour, a member until the second...
+    jit.grant(team("octocat", Permission::Maintain, 1))
+        .await
+        .unwrap();
+    jit.grant(team("octocat", Permission::Write, 2))
+        .await
+        .unwrap();
+    // ...and a member until the first, a maintainer until the second.
+    jit.grant(team("hubot", Permission::Write, 1))
+        .await
+        .unwrap();
+    jit.grant(team("hubot", Permission::Maintain, 2))
+        .await
+        .unwrap();
+
+    app.travel(61.minutes());
+    jit.expire().await.unwrap();
+    assert_eq!(role("oncall", "octocat").await.as_deref(), Some("member"));
+    assert_eq!(role("oncall", "hubot").await.as_deref(), Some("maintainer"));
+
+    app.travel(1.hour());
+    jit.expire().await.unwrap();
+    assert_eq!(role("oncall", "octocat").await, None);
+    assert_eq!(role("oncall", "hubot").await, None);
+}
+
+#[laravel::test(app = memory_app)]
+async fn reconcile_compares_overlapping_grants_with_what_they_had_before(app: Application) {
+    let jit = jit(&app).await;
+    jit.grant(request().expires_in(1.hour())).await.unwrap();
+    let admin = jit
+        .grant(
+            request()
+                .permission(Permission::Admin)
+                .expires_in(2.hours()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(jit.reconcile().await.unwrap(), []);
+
+    app.travel(61.minutes());
+    jit.expire().await.unwrap();
+    assert_eq!(access("api", "octocat").await, Some(Permission::Admin));
+    assert_eq!(jit.reconcile().await.unwrap(), []);
+
+    app.travel(1.hour());
+    jit.expire().await.unwrap();
+    assert_eq!(access("api", "octocat").await, None);
+    assert_eq!(jit.reconcile().await.unwrap(), []);
+
+    // Access that comes back after both have ended is drift...
+    give("api", "octocat", Permission::Write).await;
+    let drift = jit.reconcile().await.unwrap();
+    assert_eq!(drift.len(), 1);
+    assert_eq!(drift[0].grant.id, admin.id);
+    assert_eq!(
+        (drift[0].expected.as_str(), drift[0].actual.as_str()),
+        ("none", "write")
+    );
+}
+
+// Races: the provider is asked once, whoever ends the grant...
+
+/// GitHub's answers where octocat starts without access to `api`, `web` or `docs`, each with
+/// a request ID.
+fn github_host_routes() -> impl Fn(&client::Request) -> client::FakeResponse + Send + Sync + use<> {
+    let mut answers = Vec::new();
+    for repo in ["api", "web", "docs"] {
+        let id = repo.to_uppercase();
+        answers.extend([
+            (
+                format!("GET /repos/acme/{repo}/collaborators?affiliation=direct&per_page=100"),
+                ok(json!([])),
+            ),
+            (
+                format!("GET /repos/acme/{repo}/teams?per_page=100"),
+                ok(json!([])),
+            ),
+            (
+                format!("GET /repos/acme/{repo}/invitations?per_page=100"),
+                ok(json!([])),
+            ),
+            (
+                format!("PUT /repos/acme/{repo}/collaborators/octocat"),
+                status(204).header("x-github-request-id", &format!("PUT-{id}")),
+            ),
+            (
+                format!("DELETE /repos/acme/{repo}/collaborators/octocat"),
+                status(204).header("x-github-request-id", &format!("DELETE-{id}")),
+            ),
+        ]);
+    }
+    let answers: Vec<(&str, client::FakeResponse)> = answers
+        .iter()
+        .map(|(route, response)| (route.as_str(), response.clone()))
+        .collect();
+    routes(&answers)
+}
+
+fn github_host() -> client::HttpFake {
+    client::fake().with("*", github_host_routes())
+}
+
+fn on_github() -> GrantRequest {
+    GrantRequest {
+        provider: "github".into(),
+        ..request()
+    }
+}
+
+fn deletes(http: &client::HttpFake, repo: &str) -> usize {
+    let route = format!("DELETE /repos/acme/{repo}/collaborators/octocat");
+    common::sent(http)
+        .iter()
+        .filter(|sent| **sent == route)
+        .count()
+}
+
+#[laravel::test(app = common::create)]
+async fn expiry_and_a_revoke_at_once_end_the_access_once(app: Application) {
+    let http = github_host();
+    let jit = jit(&app).await;
+    let grant = jit.grant(on_github()).await.unwrap();
+
+    app.travel(3.hours());
+    let (expiry, revoked) = tokio::join!(jit.expire(), jit.revoke(grant.id, "lead@example.com"));
+
+    let (expiry, revoked) = (expiry.unwrap(), revoked.unwrap());
+    assert_eq!(deletes(&http, "api"), 1);
+    let stored = jit.find(grant.id).await.unwrap().unwrap();
+    assert!(
+        matches!(stored.status, Status::Expired | Status::Revoked),
+        "{stored:?}"
+    );
+    assert_eq!(revoked, stored);
+    assert!(expiry.failed.is_empty());
+    assert_eq!(
+        expiry.expired.len(),
+        usize::from(stored.status == Status::Expired)
+    );
+    let ended: Vec<Action> = actions(&jit, grant.id)
+        .await
+        .into_iter()
+        .filter(|action| matches!(action, Action::Expired | Action::Revoked))
+        .collect();
+    assert_eq!(ended.len(), 1);
+}
+
+#[laravel::test(app = common::create)]
+async fn two_expiry_runs_at_once_end_each_grant_once(app: Application) {
+    let http = github_host();
+    let jit = jit(&app).await;
+    let api = jit.grant(on_github()).await.unwrap();
+    let web = jit.grant(on_github().repo("web")).await.unwrap();
+
+    app.travel(3.hours());
+    let (first, second) = tokio::join!(jit.expire(), jit.expire());
+
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!((deletes(&http, "api"), deletes(&http, "web")), (1, 1));
+    let mut expired: Vec<i64> = first
+        .expired
+        .iter()
+        .chain(&second.expired)
+        .map(|grant| grant.id)
+        .collect();
+    expired.sort_unstable();
+    assert_eq!(expired, [api.id, web.id]);
+    assert!(first.failed.is_empty() && second.failed.is_empty());
+    for id in [api.id, web.id] {
+        assert_eq!(jit.find(id).await.unwrap().unwrap().status, Status::Expired);
+        assert_eq!(actions(&jit, id).await.last(), Some(&Action::Expired));
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn expiry_backs_off_while_the_provider_is_down_and_alerts_once(app: Application) {
+    let events = event::fake();
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let http = {
+        let down = Arc::clone(&down);
+        client::fake()
+            .with(
+                "api.github.com/repos/acme/api/collaborators/octocat",
+                move |request: &client::Request| {
+                    if request.method() == Method::DELETE && down.load(Ordering::SeqCst) {
+                        answer(500, json!({ "message": "Server Error" }))
+                    } else {
+                        status(204)
+                    }
+                },
+            )
+            .with("*", github_host_routes())
+    };
+    let jit = jit(&app).await;
+    let grant = jit.grant(on_github()).await.unwrap();
+    app.travel(2.hours());
+
+    // The scheduler's run each minute, and whether it asked GitHub...
+    let mut asked = Vec::new();
+    for _ in 0..8 {
+        let before = deletes(&http, "api");
+        let expiry = jit.expire().await.unwrap();
+        asked.push(deletes(&http, "api") > before);
+        assert!(expiry.expired.is_empty());
+        assert_eq!(
+            jit.find(grant.id).await.unwrap().unwrap().status,
+            Status::Active
+        );
+        app.travel(1.minute());
+    }
+    // ...a minute after the first refusal, then two, then four.
+    assert_eq!(asked, [true, true, false, true, false, false, false, true]);
+    let stuck = events.dispatched::<GrantStuck>();
+    assert_eq!(stuck.len(), 1);
+    assert_eq!(stuck[0].grant.id, grant.id);
+    assert_eq!(stuck[0].grant.attempts, 3);
+    assert!(
+        stuck[0]
+            .grant
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Server Error"))
+    );
+
+    // Once GitHub is back, the next run that's due ends it...
+    down.store(false, Ordering::SeqCst);
+    app.travel(7.minutes());
+    let expiry = jit.expire().await.unwrap();
+    assert_eq!(expiry.expired.len(), 1);
+    let ended = jit.find(grant.id).await.unwrap().unwrap();
+    assert_eq!((ended.status, ended.attempts), (Status::Expired, 4));
+    let failures = actions(&jit, grant.id)
+        .await
+        .into_iter()
+        .filter(|action| *action == Action::Failed)
+        .count();
+    assert_eq!(failures, 4);
+    events.assert_dispatched_times::<GrantStuck>(1);
+}
+
+// Approval security...
+
+#[laravel::test]
+async fn a_requester_approves_their_own_grant_only_when_a_rule_allows_it() {
+    let host = Memory::default();
+    let app = common::configure_with(
+        JitServiceProvider::new()
+            .extend("memory", move |_| host.clone())
+            .self_approval_when(|grant| grant.permission == Permission::Read),
+    )
+    .with_env("JIT_REQUIRE_APPROVAL", "true")
+    .create();
+    app.scope(async || {
+        let jit = jit(&app).await;
+        let write = jit.grant(request()).await.unwrap();
+        let read = jit
+            .grant(request().repo("docs").permission(Permission::Read))
+            .await
+            .unwrap();
+
+        for actor in ["taylor@example.com", " Taylor@Example.com "] {
+            let own = jit
+                .approve(write.id, &LEAD, actor, GrantPolicy::approve)
+                .await
+                .unwrap_err();
+            assert_eq!(status_of(&own), 403);
+        }
+        assert_eq!(access("api", "octocat").await, None);
+        assert_eq!(actions(&jit, write.id).await, [Action::Requested]);
+
+        let approved = jit
+            .approve(read.id, &LEAD, "taylor@example.com", GrantPolicy::approve)
+            .await
+            .unwrap();
+        assert_eq!(approved.status, Status::Active);
+        assert_eq!(approved.approver.as_deref(), Some("taylor@example.com"));
+        assert_eq!(access("docs", "octocat").await, Some(Permission::Read));
+    })
+    .await;
+}
+
+#[laravel::test(app = approval_app)]
+async fn an_approver_the_policy_refuses_changes_nothing(app: Application) {
+    let jit = jit(&app).await;
+    let grant = jit.grant(request()).await.unwrap();
+
+    let refused = [
+        jit.approve(
+            grant.id,
+            &Lead { may_approve: false },
+            "eve@example.com",
+            GrantPolicy::approve,
+        )
+        .await,
+        jit.approve(grant.id, &LEAD, "lead@example.com", GrantPolicy::frozen)
+            .await,
+        jit.deny(
+            grant.id,
+            &LEAD,
+            "lead@example.com",
+            GrantPolicy::frozen,
+            "Not now",
+        )
+        .await,
+    ];
+
+    for (refused, message) in refused.into_iter().zip([
+        "This action is unauthorized.",
+        "Approvals are frozen for the release.",
+        "Approvals are frozen for the release.",
+    ]) {
+        let error = refused.unwrap_err();
+        assert_eq!(status_of(&error), 403);
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let stored = jit.find(grant.id).await.unwrap().unwrap();
+    assert_eq!((stored.status, stored.approver), (Status::Pending, None));
+    assert_eq!(actions(&jit, grant.id).await, [Action::Requested]);
+    assert_eq!(access("api", "octocat").await, None);
+}
+
+#[laravel::test(app = approval_app)]
+async fn a_denied_or_expired_grant_cant_be_approved(app: Application) {
+    let jit = jit(&app).await;
+    let denied = jit.grant(request()).await.unwrap();
+    jit.deny(
+        denied.id,
+        &LEAD,
+        "lead@example.com",
+        GrantPolicy::approve,
+        "No",
+    )
+    .await
+    .unwrap();
+    let waiting = jit.grant(request().repo("web")).await.unwrap();
+    let approved = jit.grant(request().repo("docs")).await.unwrap();
+    jit.approve(approved.id, &LEAD, "lead@example.com", GrantPolicy::approve)
+        .await
+        .unwrap();
+    let approve = |id: i64| {
+        let jit = &jit;
+        async move {
+            status_of(
+                &jit.approve(id, &LEAD, "lead@example.com", GrantPolicy::approve)
+                    .await
+                    .unwrap_err(),
+            )
+        }
+    };
+
+    // Even by whoever denied it...
+    assert_eq!(approve(denied.id).await, 409);
+
+    // Run out, before the expiry job has withdrawn it, and after...
+    app.travel(3.hours());
+    assert_eq!(approve(waiting.id).await, 409);
+    assert_eq!(
+        jit.find(waiting.id).await.unwrap().unwrap().status,
+        Status::Pending
+    );
+    jit.expire().await.unwrap();
+    assert_eq!(approve(waiting.id).await, 409);
+    assert_eq!(approve(approved.id).await, 409);
+
+    for (repo, grant) in [("api", &denied), ("web", &waiting)] {
+        assert_eq!(access(repo, "octocat").await, None);
+        assert!(!actions(&jit, grant.id).await.contains(&Action::Applied));
+    }
+}
+
+fn approval_github_app() -> Application {
+    common::configure()
+        .with_env("JIT_REQUIRE_APPROVAL", "true")
+        .create()
+}
+
+#[laravel::test(app = approval_github_app)]
+async fn approving_twice_applies_once(app: Application) {
+    let http = github_host();
+    let jit = jit(&app).await;
+    let grant = jit.grant(on_github()).await.unwrap();
+    let approve = || jit.approve(grant.id, &LEAD, "lead@example.com", GrantPolicy::approve);
+
+    let (first, second) = tokio::join!(approve(), approve());
+    let third = approve().await.unwrap();
+
+    let stored = jit.find(grant.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, Status::Active);
+    assert_eq!(third, stored);
+    for approved in [first.unwrap(), second.unwrap()] {
+        assert_eq!(approved.id, grant.id);
+        assert!(matches!(approved.status, Status::Applying | Status::Active));
+    }
+    let puts = common::sent(&http)
+        .iter()
+        .filter(|sent| sent.starts_with("PUT "))
+        .count();
+    assert_eq!(puts, 1);
+    assert_eq!(
+        actions(&jit, grant.id).await,
+        [Action::Requested, Action::Approved, Action::Applied]
+    );
+}
+
+// The audit log and its events...
+
+#[laravel::test(app = approval_github_app)]
+async fn every_action_is_audited_and_dispatched_with_its_details(app: Application) {
+    app.freeze_second();
+    let events = event::fake();
+    let _http = client::fake()
+        .with(
+            "api.github.com/repos/acme/docs/collaborators/octocat",
+            answer(
+                422,
+                json!({ "message": "Cannot assign member permission of write" }),
+            ),
+        )
+        .with(
+            "api.github.com/repos/acme/web/collaborators/octocat",
+            |request: &client::Request| {
+                if request.method() == Method::DELETE {
+                    answer(500, json!({ "message": "Server Error" }))
+                } else {
+                    status(204).header("x-github-request-id", "PUT-WEB")
+                }
+            },
+        )
+        .with("*", github_host_routes());
+    let jit = jit(&app).await;
+    let approve = |id: i64| jit.approve(id, &LEAD, "lead@example.com", GrantPolicy::approve);
+    let started = laravel::now().timestamp();
+    let later = started.checked_add(5.hours()).unwrap();
+
+    let revoked = jit.grant(on_github()).await.unwrap();
+    approve(revoked.id).await.unwrap();
+    jit.extend_grant(revoked.id, later, "lead@example.com")
+        .await
+        .unwrap();
+    jit.revoke(revoked.id, "lead@example.com").await.unwrap();
+    let denied = jit.grant(on_github().repo("ops")).await.unwrap();
+    jit.deny(
+        denied.id,
+        &LEAD,
+        "lead@example.com",
+        GrantPolicy::approve,
+        "Use the read replica",
+    )
+    .await
+    .unwrap();
+    let refused = jit.grant(on_github().repo("docs")).await.unwrap();
+    assert_eq!(status_of(&approve(refused.id).await.unwrap_err()), 422);
+    let stuck = jit.grant(on_github().repo("web")).await.unwrap();
+    approve(stuck.id).await.unwrap();
+    let expired = jit.grant(on_github()).await.unwrap();
+    approve(expired.id).await.unwrap();
+    let lapsed = jit.grant(on_github().repo("lapsed")).await.unwrap();
+    app.travel(3.hours());
+    let ended = laravel::now().timestamp();
+    jit.expire().await.unwrap();
+
+    let error = async |id: i64| jit.find(id).await.unwrap().unwrap().last_error.unwrap();
+    let (refusal, outage) = (error(refused.id).await, error(stuck.id).await);
+    assert!(refusal.contains("Cannot assign"), "{refusal}");
+    assert!(outage.contains("Server Error"), "{outage}");
+    let (requester, lead) = ("taylor@example.com", "lead@example.com");
+    let old_expiry = revoked.expires_at.to_string();
+    let new_expiry = later.to_string();
+    #[rustfmt::skip]
+    let expected = [
+        (revoked.id, Action::Requested, requester, "api", None, Some("write"), None, started),
+        (revoked.id, Action::Approved, lead, "api", Some("pending"), Some("applying"), None, started),
+        (revoked.id, Action::Applied, lead, "api", Some("none"), Some("write"), Some("PUT-API"), started),
+        (revoked.id, Action::Extended, lead, "api", Some(old_expiry.as_str()), Some(new_expiry.as_str()), None, started),
+        (revoked.id, Action::Revoked, lead, "api", Some("write"), Some("none"), Some("DELETE-API"), started),
+        (denied.id, Action::Requested, requester, "ops", None, Some("write"), None, started),
+        (denied.id, Action::Denied, lead, "ops", Some("pending"), Some("Use the read replica"), None, started),
+        (refused.id, Action::Requested, requester, "docs", None, Some("write"), None, started),
+        (refused.id, Action::Approved, lead, "docs", Some("pending"), Some("applying"), None, started),
+        (refused.id, Action::Failed, lead, "docs", None, Some(refusal.as_str()), None, started),
+        (stuck.id, Action::Requested, requester, "web", None, Some("write"), None, started),
+        (stuck.id, Action::Approved, lead, "web", Some("pending"), Some("applying"), None, started),
+        (stuck.id, Action::Applied, lead, "web", Some("none"), Some("write"), Some("PUT-WEB"), started),
+        (expired.id, Action::Requested, requester, "api", None, Some("write"), None, started),
+        (expired.id, Action::Approved, lead, "api", Some("pending"), Some("applying"), None, started),
+        (expired.id, Action::Applied, lead, "api", Some("none"), Some("write"), Some("PUT-API"), started),
+        (lapsed.id, Action::Requested, requester, "lapsed", None, Some("write"), None, started),
+        (stuck.id, Action::Failed, SCHEDULER, "web", Some("write"), Some(outage.as_str()), None, ended),
+        (expired.id, Action::Expired, SCHEDULER, "api", Some("write"), Some("none"), Some("DELETE-API"), ended),
+        (lapsed.id, Action::Expired, SCHEDULER, "lapsed", Some("pending"), Some("expired"), None, ended),
+    ];
+
+    let entries = jit.audit(None).await.unwrap();
+    let lines: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.grant_id.unwrap(),
+                entry.action,
+                entry.actor.as_str(),
+                entry
+                    .target
+                    .as_deref()
+                    .unwrap()
+                    .strip_prefix("repo ")
+                    .unwrap(),
+                entry.before.as_deref(),
+                entry.after.as_deref(),
+                entry.response_id.as_deref(),
+                entry.created_at,
+            )
+        })
+        .collect();
+    assert_eq!(lines, expected);
+    assert!(entries.iter().all(|entry| {
+        entry.provider == "github"
+            && entry.org == "acme"
+            && entry.subject.as_deref() == Some("user octocat")
+            && !entry.dry_run
+    }));
+    // ...and every entry went out as an event, as it was saved.
+    let dispatched: Vec<AuditEntry> = events
+        .dispatched::<AuditEntry>()
+        .iter()
+        .map(|entry| (**entry).clone())
+        .collect();
+    assert_eq!(dispatched, entries);
 }

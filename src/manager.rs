@@ -23,6 +23,8 @@ pub struct Jit {
     providers: RwLock<BTreeMap<String, Arc<dyn Provider>>>,
     #[cfg(feature = "database")]
     pub(crate) approval: Option<crate::grants::ApprovalRule>,
+    #[cfg(feature = "database")]
+    pub(crate) self_approval: Option<crate::grants::SelfApprovalRule>,
 }
 
 impl Jit {
