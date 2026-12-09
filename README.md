@@ -443,7 +443,18 @@ Set `GITHUB_TOKEN` and the other credentials to any value in your test environme
 
 ### Live tests
 
-`tests/live` runs the providers against real hosts, on throwaway accounts: per host, an invitation that's listed as pending and cancelled, a team that's created, joined, left and deleted, repository access that's granted, checked in effect and revoked, and a two-minute grant that the scheduler's own expiry task ends. Each team it creates is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when the test fails, along with leftovers from a run that crashed. Plain `cargo test` never builds it, and CI runs only its checks of the setup and of the levels it grants, against a fake GitHub.
+`tests/live` runs the providers against real hosts, on throwaway accounts: per host, an invitation that's listed as pending and cancelled, a team that's created, joined, left and deleted, repository access that's granted, checked in effect and revoked, and a two-minute grant that the scheduler's own expiry task ends. On GitHub it also runs:
+
+| Test | What it checks |
+| --- | --- |
+| `github_nested_teams` | A parent team and a child under it, whose parent GitHub reports, renamed and described anew with `update_team`, and still under its parent |
+| `github_team_repo_access` | A team granted write on the repository, listed at write by `repo_access`, then revoked and gone |
+| `github_grant_expires` | Beside the repository grant, a grant of a team's membership, which shares its two minutes, and which the expiry task ends too |
+| `github_grant_extended_and_revoked` | A grant that `extend_grant` moves, stored and still in effect, then revoked by hand, which puts back what the account had, such as write through the base permission |
+| `github_reconcile_drift` | A grant whose access is removed through the provider, behind the grant's back, which `reconcile` reports as drift, and reports no more once the grant is revoked |
+| `github_invite_a_member` | An invitation to the second account by username, a member already, which gives no invitation, as `Invitation::id` says, and leaves none pending |
+
+Each team it creates is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when the test fails, children before their parents, along with leftovers from a run that crashed. It never removes anyone from an organization. Plain `cargo test` never builds it, and CI runs only its tests against a fake GitHub, of the setup checks, the levels it grants, its grants, invitations and teams.
 
 Set up accounts you can lose, never your real organization:
 
@@ -467,7 +478,7 @@ To run it locally, export the variables, then:
 cargo test --features live-tests --test live -- --ignored --test-threads=1 --nocapture
 ```
 
-Add `github_`, `gitlab_` or `bitbucket_` after `--ignored` to run one host's. To run it from GitHub, add the variables as repository secrets under **Settings → Secrets and variables → Actions**, then run **Actions → Live → Run workflow**. The grant tests wait for their two minutes, so a run with every host takes about seven.
+Add `github_`, `gitlab_` or `bitbucket_` after `--ignored` to run one host's. To run it from GitHub, add the variables as repository secrets under **Settings → Secrets and variables → Actions**, then run **Actions → Live → Run workflow**. The grant tests wait for their two minutes, which GitHub's repository and team grants share, so GitHub's tests take about two and a half minutes, and a run with every host about seven.
 
 ## Trying it out
 
