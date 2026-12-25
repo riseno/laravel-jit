@@ -5,9 +5,7 @@ mod common;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::Poll;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::host::{API, Host, OCTOCAT};
 use laravel::db;
@@ -235,34 +233,20 @@ async fn servers_granting_and_ending_at_once_leave_nothing_behind() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_that_dies_while_it_applies_a_grant_leaves_no_access() {
     let cluster = cluster(2).await;
-    // The server dies the moment GitHub has given the access.
-    let given = Arc::new(AtomicBool::new(false));
-    let dead = Arc::clone(&given);
-    cluster.host.after(move |route, _| {
-        if route.starts_with("PUT /repos/") {
-            dead.store(true, Ordering::SeqCst);
-        }
+    // The server dies the moment GitHub has given the access: nothing after that runs.
+    cluster.host.after(|route, _| {
+        assert!(!route.starts_with("PUT /repos/"), "the server died");
         None
     });
-    let app = &cluster.apps[0];
-    app.scope(async || {
-        let _http = cluster.host.serve();
-        let jit = app.resolve::<Jit>().await;
-        let applying = grant(&jit);
-        let died = std::future::poll_fn(|_| {
-            if given.load(Ordering::SeqCst) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        });
-        tokio::select! {
-            biased;
-            () = died => {}
-            grant = applying => panic!("the grant was applied: {grant:?}"),
-        }
-    })
-    .await;
+    let (app, host) = (cluster.apps[0].clone(), cluster.host.clone());
+    let died = tokio::spawn(async move {
+        app.scope(async || {
+            let _http = host.serve();
+            grant(&*app.resolve::<Jit>().await).await
+        })
+        .await
+    });
+    assert!(died.await.unwrap_err().is_panic());
     assert!(cluster.host.access(API, OCTOCAT).is_some());
 
     // Another server ends it once it runs out, though nothing says it was ever active.
