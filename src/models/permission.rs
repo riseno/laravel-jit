@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// A level of access to a repository, in the vocabulary every provider shares, from least to most.
 ///
-/// Each provider maps the shared levels onto its own, as the README's permission mapping shows.
+/// Each provider maps the shared levels onto its own, as docs/api.md's permission mapping shows.
 /// [`Native`](Self::Native) passes a provider's own level through untouched, for what the shared
 /// levels can't say, such as GitHub's `moderate` or a custom repository role, GitLab's `planner`,
 /// or Bitbucket's `create-repo` on a project.

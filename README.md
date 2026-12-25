@@ -1,18 +1,47 @@
 # laravel-jit
 
-Git hosting access management and just-in-time access for [Laravel Rust](https://laravel.com/rust). Providers are the foundation, as drivers are in Socialite: a `Provider` speaks one Git host's API in a vocabulary they all share, and GitHub, GitLab and Bitbucket Cloud come with the default features. Third parties add their own the same way.
+Git hosting access management and just-in-time access for [Laravel Rust](https://laravel.com/rust): GitHub, GitLab and Bitbucket Cloud providers, time-limited grants, approvals and an audit trail.
 
-On top of the providers, just-in-time access gives time-limited grants to a repository or a team. A grant can wait for an approver, ends itself when it runs out, and never takes away access it didn't give. Every action goes into an append-only audit log and out as an event.
+Requires Rust 1.99 or newer and `laravel-rust` 0.5.0.
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.3.0.
+## At a glance
+
+```rust
+// Setup: src/app.rs, then `migrate`
+providers.add(laravel_jit::JitServiceProvider::new());
+
+// A provider, from the environment or from a tenant's credentials
+let github = jit.provider("github")?;                       // GITHUB_TOKEN or GITHUB_APP_*
+let gitlab = jit.build(GitLabConfig::token(tenant_token))?; // also GitHubConfig::app(..), BitbucketConfig::api_token(..)
+
+// One vocabulary for every host
+github.invite("acme", &Invitee::Email("taylor@example.com".into()), &Permission::Write).await?;
+github.members("acme").await?;
+github.create_team("acme", &TeamSpec::new("backend")).await?;
+gitlab.grant_repo("acme", "api", &Subject::Team("backend".into()), &Permission::Maintain).await?;
+gitlab.effective_access("acme", "api", "octocat").await?;
+
+// Time-limited access, ended by the scheduler
+let grant = jit.grant(GrantRequest::new("github", "acme").repo("api").user("octocat")
+    .permission(Permission::Write).expires_in(2.hours())
+    .reason("INC-4521").requester("taylor@example.com")).await?;
+jit.approve(grant.id, &*user, &user.email, GrantPolicy::approve).await?;
+jit.revoke(grant.id, "taylor@example.com").await?;
+jit.reconcile().await?;                                     // where the hosts disagree
+
+// Tests
+let fake = jit.fake();
+fake.assert_sent(|call| call.operation == Operation::GrantRepo);
+```
+
+Every method, permission, command and setting is in [docs/api.md](docs/api.md).
 
 - [Installation](#installation)
-- [Providers](#providers): [GitHub](#github), [GitLab](#gitlab), [Bitbucket Cloud](#bitbucket-cloud)
-- [Capabilities](#capabilities)
-- [Permissions](#permissions)
+- [Providers](#providers)
+- [Credentials at runtime](#credentials-at-runtime)
 - [Just-in-time access](#just-in-time-access)
 - [Writing a provider](#writing-a-provider)
-- [Testing](#testing): [Live tests](#live-tests)
+- [Testing](#testing)
 - [Trying it out](#trying-it-out)
 - [What isn't supported yet](#what-isnt-supported-yet)
 
@@ -20,7 +49,7 @@ Requires Rust 1.99 or newer and `laravel-rust` 0.3.0.
 
 ```toml
 [dependencies]
-laravel-jit = { git = "https://github.com/riseno/laravel-jit" }
+laravel-jit = "0.1"
 ```
 
 The default features are `github`, `gitlab`, `bitbucket` and `database`. `database` keeps grants and the audit log in the `jit_grants` and `jit_audit` tables, and needs the application's database driver, such as `laravel-rust`'s `database-postgres`. Without it, the providers work on their own.
@@ -55,22 +84,7 @@ pub async fn onboard(jit: Inject<Jit>) -> laravel::Result<()> {
 }
 ```
 
-Every provider shares this vocabulary:
-
-| Concept | GitHub | GitLab | Bitbucket Cloud |
-| --- | --- | --- | --- |
-| Organization | Organization | Group, by full path | Workspace |
-| Team | Team, by slug | Subgroup, by path within the group | Group, by slug |
-| Repository | Repository | Project, by path within the group | Repository slug, or `project:KEY` for a project's permissions |
-| User | Login | Username, or numeric user ID | Account ID, or `{UUID}` |
-
-Granting a permission a user or team already has isn't an error, and neither is removing access that's already gone. Lists follow every page, by the `Link` header, or GitLab's `X-Next-Page` when there's no link. A `429` or `503` with `Retry-After` is retried when the wait fits in the request's minute, and a dropped connection, `502` or `504` is retried for requests that can't change anything twice. A spent rate limit fails with `Error::RateLimited` and its reset time, from GitHub's `X-RateLimit-*` or GitLab's `RateLimit-*` headers. Other refusals fail with a typed error that says what went wrong: `Error::Unauthorized` for a `401`, `Forbidden` for a `403`, `NotFound` for a `404`, `Conflict` for a `409`, `Rejected` for a `422`, and `Api` with the status for the rest, each with the provider's message. `Error::is_status(code)` matches any of them.
-
-Tokens travel in `Authorization` headers, which Laravel's HTTP client redacts, and paths that carry an email address or a Bitbucket account ID are sent with `redact_url`. An access token's answer that can't be read, from a GitHub App's installation or a Bitbucket OAuth consumer, fails without quoting its body, so the token stays out of errors, logs and the audit log. A test captures every span and log line, at every level, through each provider's calls to check it.
-
-### GitHub
-
-REST API v3, version `2026-03-10`, with a personal access token or a GitHub App:
+From the environment, set each host's credentials:
 
 ```ini
 GITHUB_TOKEN=                # a fine-grained or classic personal access token
@@ -81,34 +95,10 @@ GITHUB_APP_INSTALLATION_ID=  # optional: without it, each organization's install
 GITHUB_API_URL=https://api.github.com   # https://HOST/api/v3 for GitHub Enterprise Server
 ```
 
-A GitHub App signs a JSON Web Token with its private key and trades it for an installation token per organization, which the provider keeps until a minute before it expires. Give the App, or a fine-grained token, these permissions, and install the App on the organization:
-
-| Permission | Access | For |
-| --- | --- | --- |
-| Organization: Members | Read and write | Invitations, members, teams and team members |
-| Repository: Administration | Read and write | Collaborators, repository invitations, team repository permissions |
-| Repository: Metadata | Read | Required by GitHub for every repository permission |
-
-A classic token needs the `admin:org` and `repo` scopes. Inviting people and removing members takes an organization owner's token.
-
-A user outside the organization gets an invitation to the repository rather than access, which they have once they accept it. Removing a user also withdraws the repository invitations they haven't accepted. GitHub deletes a removed collaborator's private forks of the repository, so revoking access does too.
-
-### GitLab
-
-REST API v4, on gitlab.com or a self-hosted GitLab:
-
 ```ini
 GITLAB_URL=https://gitlab.com   # or your GitLab
 GITLAB_TOKEN=                   # a group, project or personal access token
 ```
-
-The token needs the `api` scope. A group access token with the Owner role covers the group, its subgroups and its projects. A personal access token acts with its user's roles: Owner of the group for invitations and members, and Maintainer of a project for its members and for sharing it with a group.
-
-An email address gets an invitation, which `cancel_invitation` withdraws by the address. A user GitLab knows joins at once. A team that a project is shared with is a group's full path, and sharing a project with a group again changes its level. Deleting a subgroup schedules it for deletion after GitLab's retention period.
-
-### Bitbucket Cloud
-
-REST API 2.0, with an Atlassian API token, an OAuth consumer, or an access token:
 
 ```ini
 BITBUCKET_EMAIL=             # the Atlassian account's email
@@ -120,49 +110,38 @@ BITBUCKET_CONSUMER_SECRET=   # the consumer's Secret
 BITBUCKET_TOKEN=
 ```
 
-Bitbucket documents only API tokens, which replaced app passwords, for reading and changing permissions. Give the token `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`, and `admin:project:bitbucket` for project permissions. An OAuth consumer trades its key and secret for an hour's access token through the client credentials grant, and its schema lists the `repository:admin` and `project:admin` scopes, but the permission endpoints' own descriptions name only API tokens. Bitbucket doesn't let access tokens read or change permissions at all.
+The permissions each token or App needs are in [docs/api.md](docs/api.md#credentials-and-permissions). What each host can do differs: an unsupported operation fails with `Error::Unsupported`, never quietly, and `Provider::supports` says which.
 
-API 2.0 has no endpoints to invite people, remove them from a workspace, or create groups and manage their members, so those operations fail with `Error::Unsupported`. A group can still be given access to a repository or a project.
+## Credentials at runtime
 
-## Capabilities
+An application with its own customers holds a credential per tenant, not in its environment. `Jit::build` takes one and returns a provider for it:
 
-What each built-in provider supports, as `Provider::capabilities()` and `jit:capabilities` report it. The rest fail with `Error::Unsupported { provider, operation }`.
+```rust
+use laravel::container::Inject;
+use laravel_jit::{BitbucketConfig, GitHubConfig, GitLabConfig, Jit};
 
-| Operation | GitHub | GitLab | Bitbucket Cloud |
-| --- | --- | --- | --- |
-| `invite` (email, username or ID) | `POST /orgs/{org}/invitations` | `POST /groups/:id/invitations` | Unsupported |
-| `remove_member` | `DELETE /orgs/{org}/members/{user}` | `DELETE /groups/:id/members/:user_id` | Unsupported |
-| `members` | `GET /orgs/{org}/members` | `GET /groups/:id/members` | `GET /workspaces/{workspace}/members` |
-| `pending_invitations` | `GET /orgs/{org}/invitations` | `GET /groups/:id/invitations` | Unsupported |
-| `cancel_invitation` | `DELETE /orgs/{org}/invitations/{id}` | `DELETE /groups/:id/invitations/:email` | Unsupported |
-| `teams` | `GET /orgs/{org}/teams` | `GET /groups/:id/subgroups` | Unsupported |
-| `create_team` | `POST /orgs/{org}/teams` | `POST /groups` with `parent_id` | Unsupported |
-| `update_team` | `PATCH /orgs/{org}/teams/{team}` | `PUT /groups/:id` | Unsupported |
-| `delete_team` | `DELETE /orgs/{org}/teams/{team}` | `DELETE /groups/:id` | Unsupported |
-| `team_members` | `GET /orgs/{org}/teams/{team}/members` | `GET /groups/:id/members` | Unsupported |
-| `add_team_member` | `PUT /orgs/{org}/teams/{team}/memberships/{user}` | `POST`, or `PUT` when present, `/groups/:id/members` | Unsupported |
-| `remove_team_member` | `DELETE /orgs/{org}/teams/{team}/memberships/{user}` | `DELETE /groups/:id/members/:user_id` | Unsupported |
-| `repo_access` | `GET /repos/{org}/{repo}/collaborators?affiliation=direct`, `GET /repos/{org}/{repo}/teams` | `GET /projects/:id/members`, the project's `shared_with_groups` | `GET …/permissions-config/users` and `/groups` |
-| `grant_repo` | `PUT /repos/{org}/{repo}/collaborators/{user}`, `PUT /orgs/{org}/teams/{team}/repos/{org}/{repo}` | `POST`, or `PUT` when present, `/projects/:id/members`, `POST /projects/:id/share` | `PUT …/permissions-config/users/{id}` or `/groups/{slug}` |
-| `revoke_repo` | `DELETE` the same, and the user's pending repository invitations | `DELETE /projects/:id/members/:user_id`, `DELETE /projects/:id/share/:group_id` | `DELETE` the same |
-| `effective_access` | `GET /repos/{org}/{repo}/collaborators/{user}/permission` | `GET /projects/:id/members/all/:user_id` | `GET /workspaces/{workspace}/permissions/repositories/{repo}` |
+pub async fn members(jit: Inject<Jit>, tenant: Tenant) -> laravel::Result<()> {
+    // A GitHub App: its ID, its private key's PEM, and the tenant's installation.
+    let github = jit.build(GitHubConfig::app(tenant.app_id, tenant.private_key, tenant.installation_id))?;
+    // A GitLab token, on gitlab.com or the tenant's own GitLab.
+    let gitlab = jit.build(GitLabConfig::token(tenant.gitlab_token).url(tenant.gitlab_url))?;
+    // A Bitbucket API token and its account's email.
+    let bitbucket = jit.build(BitbucketConfig::api_token(tenant.email, tenant.api_token))?;
 
-## Permissions
+    github.members("acme").await?;
+    Ok(())
+}
+```
 
-`Permission` is shared by every provider: `Read`, `Triage`, `Write`, `Maintain` and `Admin`. Each maps to the strongest native level that gives no more than it does, and `Permission::Native("…")` passes a provider's own level through for anything the shared ones can't say.
+- A provider is kept for its credentials, by a SHA-256 of them and never the secret itself, so an installation token is issued once and reused. Tenants never share one.
+- `jit.forget(..)` drops it, as when a tenant rotates or removes a credential.
+- Runtime credentials never fall back to the environment's. Incomplete ones fail at `build`.
+- A private key passed here must be the PEM. A file path is read only from `GITHUB_APP_PRIVATE_KEY`.
+- The `Debug` output of each config shows `[redacted]` for every secret.
+- `url` is where the secret is sent. Check any address a tenant gives you before you use it.
+- Bitbucket has replaced app passwords with API tokens, so there is no app password constructor.
 
-| Permission | GitHub | GitLab | Bitbucket Cloud |
-| --- | --- | --- | --- |
-| `Read` | `pull` | Reporter (20) | `read` |
-| `Triage` | `triage` | Reporter (20) | `read` |
-| `Write` | `push` | Developer (30) | `write` |
-| `Maintain` | `maintain` | Maintainer (40) | `write` |
-| `Admin` | `admin` | Owner (50) | `admin` |
-| Native | `moderate`, or a custom repository role's name | `minimal_access` (5), `guest` (10), `planner` (15), `security_manager` (25), or a number | `create-repo` on a project |
-
-Reading levels back gives the shared permission they map from, so GitLab's Reporter reads as `Read`, and Bitbucket's `write` as `Write`. GitHub's `read` and `write` read as `Read` and `Write`. GitLab ranks its native levels, so a Security Manager already has `Read`, and GitHub ranks its built-in `moderate` role between `Triage` and `Write`, so a writer can moderate already, and a grant of `moderate` to someone with `triage` puts `triage` back when it ends.
-
-A team grant makes its user a team maintainer for `Maintain` and `Admin`, and a member otherwise. On GitLab, a subgroup's member has Developer (30) and a maintainer Maintainer (40). Inviting with `Admin` makes a GitHub organization owner, and a GitLab invitation takes the role's access level.
+Grants take a provider by its registered name, not a built one: see [What isn't supported yet](#what-isnt-supported-yet).
 
 ## Just-in-time access
 
@@ -309,31 +288,6 @@ A listener's error is reported rather than returned, so it can't stop access fro
 
 `Jit::reconcile`, and `jit:reconcile`, compare the grants with the providers. Each active grant's access should be there, and each grant that ended in the last 24 hours should have left what its subject had before. A grant stuck while it was being applied is drift too. `jit:reconcile` lists the drift and exits with `1` when there is any.
 
-### Commands
-
-| Command | Does |
-| --- | --- |
-| `jit:invite github acme taylor@example.com --role write` | Invites someone to an organization, by email, username or ID |
-| `jit:grant github acme --repo api --user octocat --permission write --for 2h --reason "INC-4521"` | Grants access, `--team` for a team's membership, `--group` for a team's repository access, `--dry-run` to record it only |
-| `jit:revoke 12` | Ends a grant early |
-| `jit:expire` | Ends the grants that have run out |
-| `jit:list`, `jit:list --status expired`, `jit:list --all` | Lists the pending and active grants, or those in a status |
-| `jit:capabilities`, `jit:capabilities bitbucket` | Shows what each provider supports |
-| `jit:reconcile` | Lists where the providers disagree with the grants |
-
-`--actor` and `--requester` name who's at the console, `console` by default.
-
-### Configuration
-
-| Variable | Default | |
-| --- | --- | --- |
-| `JIT_REQUIRE_APPROVAL` | `false` | Whether every grant waits for approval |
-| `JIT_APPROVERS` | | Who gets an email about pending grants, comma-separated |
-| `JIT_DEFAULT_DURATION` | `60` | Minutes a grant lasts when it doesn't say |
-| `JIT_MAX_DURATION` | `1440` | The most minutes from now a grant may last |
-| `JIT_DRY_RUN` | `false` | Record changes without asking the providers |
-| `JIT_ALERT_AFTER` | `3` | Refusals in a row to end a grant's access before `GrantStuck` is dispatched |
-
 ## Writing a provider
 
 Implement `Provider` for your host, list what it supports, and register it. Each operation you don't implement fails with `Error::Unsupported`. Go through Laravel's HTTP client, so `client::fake()` works in tests:
@@ -405,7 +359,37 @@ A registration under `github`, `gitlab` or `bitbucket` replaces the built-in pro
 
 ## Testing
 
-Every built-in provider sends its requests through Laravel's HTTP client, so `client::fake()` answers them, and nothing reaches GitHub:
+`Jit::fake` answers every provider from memory, registered and built ones, and grants too, so a test needs no credentials and no HTTP fake:
+
+```rust
+use laravel::testing::prelude::*;
+use laravel_jit::{GitLabConfig, Jit, Operation, Permission, Subject};
+
+#[laravel::test]
+async fn a_tenants_grant_goes_to_their_gitlab(app: Application) {
+    let jit = app.resolve::<Jit>().await;
+    let fake = jit.fake();
+
+    jit.build(GitLabConfig::token("tenant-a"))
+        .unwrap()
+        .grant_repo(
+            "acme",
+            "api",
+            &Subject::User("octocat".into()),
+            &Permission::Write,
+        )
+        .await
+        .unwrap();
+
+    fake.assert_sent(|call| {
+        call.operation == Operation::GrantRepo && call.used(GitLabConfig::token("tenant-a"))
+    });
+}
+```
+
+`fake.calls()` lists every `Call`, and `fake.assert_nothing_sent()` asserts there were none. The fake supports what the real provider does, so an unsupported operation still fails.
+
+To check the requests themselves, use `client::fake()`. Every built-in provider sends its requests through Laravel's HTTP client, so it answers them, and nothing reaches GitHub:
 
 ```rust
 use laravel::http::client;
@@ -441,45 +425,6 @@ async fn a_hotfix_grant_gives_write_access(app: Application) {
 
 Set `GITHUB_TOKEN` and the other credentials to any value in your test environment. To test grant logic without a host, register an in-memory provider like the demo's under a name of your own, and travel in time with `app.travel(..)` before calling `Jit::expire`.
 
-### Live tests
-
-`tests/live` runs the providers against real hosts, on throwaway accounts: per host, an invitation that's listed as pending and cancelled, a team that's created, joined, left and deleted, repository access that's granted, checked in effect and revoked, and a two-minute grant that the scheduler's own expiry task ends. On GitHub it also runs:
-
-| Test | What it checks |
-| --- | --- |
-| `github_nested_teams` | A parent team and a child under it, whose parent GitHub reports, renamed and described anew with `update_team`, and still under its parent |
-| `github_team_repo_access` | A team granted write on the repository, listed at write by `repo_access`, then revoked and gone |
-| `github_grant_expires` | Beside the repository grant, a grant of a team's membership, which shares its two minutes, and which the expiry task ends too |
-| `github_grant_extended_and_revoked` | A grant that `extend_grant` moves, stored and still in effect, then revoked by hand, which puts back what the account had, such as write through the base permission |
-| `github_reconcile_drift` | A grant whose access is removed through the provider, behind the grant's back, which `reconcile` reports as drift, and reports no more once the grant is revoked |
-| `github_invite_a_member` | An invitation to the second account by username, a member already, which gives no invitation, as `Invitation::id` says, and leaves none pending |
-
-Each team it creates is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when the test fails, children before their parents, along with leftovers from a run that crashed. It never removes anyone from an organization. Plain `cargo test` never builds it, and CI runs only its tests against a fake GitHub, of the setup checks, the levels it grants, its grants, invitations and teams.
-
-Set up accounts you can lose, never your real organization:
-
-- **GitHub**: a new organization, a private repository in it, a second account that's a plain member of the organization, not an owner and not the token's own account, and an email address that isn't in the organization. Use a fine-grained token whose resource owner is the organization, with Organization **Members: Read and write** and Repository **Administration: Read and write** and **Metadata: Read** on the repository, from an organization owner. A classic token needs `admin:org` and `repo`. A GitHub App needs the same permissions, installed on the organization.
-- **GitLab**: a new group, a project in it, a second user who isn't a member of the group or the project, and an email address that isn't. Use a group access token with the Owner role, or an owner's personal access token, with the `api` scope.
-- **Bitbucket Cloud**: a new workspace, a repository in it, and a second account that's a member of the workspace without an explicit permission on the repository, by its Atlassian account ID. Use an Atlassian API token of a workspace admin, with `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`. API 2.0 can't invite people or manage groups, so Bitbucket runs the repository and grant tests only.
-
-| Host | Variables |
-| --- | --- |
-| GitHub | `JIT_LIVE_GITHUB_ORG`, `JIT_LIVE_GITHUB_REPO`, `JIT_LIVE_GITHUB_USER` (the second account's login), `JIT_LIVE_GITHUB_INVITEE` (the email address), and `JIT_LIVE_GITHUB_TOKEN`, or `JIT_LIVE_GITHUB_APP_ID` and `JIT_LIVE_GITHUB_APP_PRIVATE_KEY` with an optional `JIT_LIVE_GITHUB_APP_INSTALLATION_ID` |
-| GitLab | `JIT_LIVE_GITLAB_URL`, `JIT_LIVE_GITLAB_GROUP`, `JIT_LIVE_GITLAB_PROJECT` (its path in the group), `JIT_LIVE_GITLAB_USER` (the second user's username), `JIT_LIVE_GITLAB_INVITEE`, `JIT_LIVE_GITLAB_TOKEN` |
-| Bitbucket Cloud | `JIT_LIVE_BITBUCKET_WORKSPACE`, `JIT_LIVE_BITBUCKET_REPO`, `JIT_LIVE_BITBUCKET_USER` (the second account's ID), `JIT_LIVE_BITBUCKET_EMAIL` and `JIT_LIVE_BITBUCKET_API_TOKEN` |
-
-A test whose variables aren't set says which, and passes. Each test first checks the second account's membership, and on GitHub, with a token, that it's neither an owner nor the token's own account, and fails with what to fix, such as `JIT_LIVE_GITHUB_USER is an owner of the org; make it a plain member`.
-
-The repository and grant tests then take away the direct access an earlier run left, and grant one level above what the account still has through what they can't take away, such as a team or the organization's base permission: write over read or nothing, maintain over write, and admin over maintain, or over write on Bitbucket, whose write is maintain too. They check the new level is in effect, and that revoking it, or the grant's expiry, puts back what the account had, not nothing. An account with admin already has nothing above it, so they say so and pass. Under a GitHub App the owner and token checks don't run, so an owner has admin, and these pass the same way.
-
-To run it locally, export the variables, then:
-
-```shell
-cargo test --features live-tests --test live -- --ignored --test-threads=1 --nocapture
-```
-
-Add `github_`, `gitlab_` or `bitbucket_` after `--ignored` to run one host's. To run it from GitHub, add the variables as repository secrets under **Settings → Secrets and variables → Actions**, then run **Actions → Live → Run workflow**. The grant tests wait for their two minutes, which GitHub's repository and team grants share, so GitHub's tests take about two and a half minutes, and a run with every host about seven.
-
 ## Trying it out
 
 `examples/jit-demo` registers `memory`, an in-memory provider, beside the built-in ones. `jit:demo` grants `octocat` write access to `acme/api` for three seconds, waits for it to run out, ends it as the scheduler would, and prints the audit log. CI builds it.
@@ -492,6 +437,7 @@ cargo run --example jit-demo -- jit:capabilities
 
 ## What isn't supported yet
 
+- Grants through credentials passed at runtime. A grant names a registered provider, because the scheduler ends it later, without the request that made it. Use a built provider's methods directly, or register a tenant's provider under a name of its own at startup.
 - Bitbucket Cloud invitations, removing workspace members, and creating, changing or deleting groups and their members: API 2.0 has none of these.
 - Bitbucket Data Center and Server, and GitHub's GraphQL API.
 - Grants of organization membership or organization roles. Invitations aren't time-limited.

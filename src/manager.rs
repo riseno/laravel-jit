@@ -1,7 +1,13 @@
 use std::collections::BTreeMap;
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+use std::collections::HashMap;
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+use std::sync::Mutex;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::{Error, Invitation, Invitee, JitConfig, Permission, Provider, Result};
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+use crate::Credentials;
+use crate::{Error, Invitation, Invitee, JitConfig, JitFake, Permission, Provider, Result};
 
 /// The providers, by name, and just-in-time access through them. [`JitServiceProvider`]
 /// registers it in the container with the built-in providers its features enable, so handlers,
@@ -21,6 +27,10 @@ use crate::{Error, Invitation, Invitee, JitConfig, Permission, Provider, Result}
 #[derive(Default)]
 pub struct Jit {
     providers: RwLock<BTreeMap<String, Arc<dyn Provider>>>,
+    /// The providers [`build`](Self::build) made, by their credentials' fingerprint.
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    built: Mutex<HashMap<[u8; 32], Arc<dyn Provider>>>,
+    fake: RwLock<Option<JitFake>>,
     #[cfg(feature = "database")]
     pub(crate) approval: Option<crate::grants::ApprovalRule>,
     #[cfg(feature = "database")]
@@ -40,12 +50,87 @@ impl Jit {
     ///
     /// Fails with [`Error::UnknownProvider`] when none is.
     pub fn provider(&self, name: &str) -> Result<Arc<dyn Provider>> {
+        let provider = self.registered(name)?;
+        Ok(match self.faked() {
+            Some(fake) => fake.stand_in(provider, None),
+            None => provider,
+        })
+    }
+
+    fn registered(&self, name: &str) -> Result<Arc<dyn Provider>> {
         self.providers
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .cloned()
             .ok_or_else(|| Error::UnknownProvider(name.to_owned()))
+    }
+
+    /// A provider for credentials the application holds, such as a tenant's, in place of the
+    /// environment's. It's kept for the next call with the same credentials, so a GitHub App's
+    /// installation token is issued once and reused, and no two sets of credentials share one.
+    /// Runtime credentials never fall back to the environment's.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "gitlab")]
+    /// # fn example(jit: &laravel_jit::Jit, token: String) -> laravel_jit::Result<()> {
+    /// use laravel_jit::GitLabConfig;
+    ///
+    /// let gitlab = jit.build(GitLabConfig::token(token))?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Grants take a provider by its registered name, not a built one, as the scheduler has to
+    /// end them without the request that made them.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::NotConfigured`] or [`Error::Invalid`] when the credentials are
+    /// incomplete, or a GitHub App's key isn't an RSA private key in PEM.
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    pub fn build(&self, credentials: impl Into<Credentials>) -> Result<Arc<dyn Provider>> {
+        let credentials = credentials.into();
+        let fingerprint = credentials.fingerprint();
+        if let Some(fake) = self.faked() {
+            let real = self.registered(credentials.name())?;
+            return Ok(fake.stand_in(real, Some(fingerprint)));
+        }
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(provider) = built.get(&fingerprint) {
+            return Ok(Arc::clone(provider));
+        }
+        let provider = credentials.connect()?;
+        // ponytail: grows with every distinct credential until `forget`; an LRU bound if an app
+        // rotates thousands.
+        built.insert(fingerprint, Arc::clone(&provider));
+        Ok(provider)
+    }
+
+    /// Drop the provider [`build`](Self::build) kept for these credentials, with its tokens, as
+    /// when a tenant rotates or removes them.
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    pub fn forget(&self, credentials: impl Into<Credentials>) {
+        self.built
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&credentials.into().fingerprint());
+    }
+
+    /// Answer every provider from memory from now on, in an application's tests: the registered
+    /// ones, those [`build`](Self::build) returns, and grants. See [`JitFake`].
+    pub fn fake(&self) -> JitFake {
+        self.fake
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .clone()
+    }
+
+    fn faked(&self) -> Option<JitFake> {
+        self.fake
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Register a provider under `name`, replacing any registered under it, including a built-in

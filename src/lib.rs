@@ -20,55 +20,52 @@
 mod config;
 mod console;
 mod error;
-#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
-mod http;
-mod manager;
-mod permission;
-mod provider;
-mod service_provider;
-
-#[cfg(feature = "bitbucket")]
-mod bitbucket;
-#[cfg(feature = "github")]
-mod github;
-#[cfg(feature = "gitlab")]
-mod gitlab;
-
 #[cfg(feature = "database")]
-mod approvals;
-#[cfg(feature = "database")]
-mod audit;
+mod events;
 #[cfg(feature = "database")]
 mod grants;
+mod manager;
+mod models;
 #[cfg(feature = "database")]
-mod reconcile;
+mod notifications;
+mod providers;
+mod service_provider;
+mod testing;
+
 #[cfg(feature = "database")]
-mod scheduler;
+pub(crate) use models::audit;
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+pub(crate) use providers::http;
 
 pub use async_trait::async_trait;
 pub use config::JitConfig;
 pub use error::{Error, Result};
 pub use manager::{Jit, provider};
-pub use permission::{Permission, TeamRole};
-pub use provider::{
+pub use models::permission::{Permission, TeamRole};
+pub use providers::{
     Invitation, Invitee, Member, Operation, Provider, Receipt, RepoAccess, Subject, Team, TeamSpec,
 };
 pub use service_provider::JitServiceProvider;
 
 #[cfg(feature = "bitbucket")]
-pub use bitbucket::{Bitbucket, BitbucketConfig};
+pub use providers::bitbucket::{Bitbucket, BitbucketConfig};
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+pub use providers::credentials::Credentials;
 #[cfg(feature = "github")]
-pub use github::{GitHub, GitHubConfig};
+pub use providers::github::{GitHub, GitHubConfig};
 #[cfg(feature = "gitlab")]
-pub use gitlab::{GitLab, GitLabConfig};
+pub use providers::gitlab::{GitLab, GitLabConfig};
+pub use testing::{Call, JitFake};
 
 #[cfg(feature = "database")]
-pub use approvals::{ApprovalRequested, ApproverEmail};
+pub use events::GrantStuck;
 #[cfg(feature = "database")]
-pub use audit::{Action, AuditEntry};
+pub use grants::reconcile::Drift;
 #[cfg(feature = "database")]
-pub use grants::{Grant, GrantRequest, Status, Target};
+pub use grants::scheduler::{Expiry, SCHEDULER};
 #[cfg(feature = "database")]
-pub use reconcile::Drift;
+pub use models::audit::{Action, AuditEntry};
 #[cfg(feature = "database")]
-pub use scheduler::{Expiry, GrantStuck, SCHEDULER};
+pub use models::grant::{Grant, GrantRequest, Status, Target};
+#[cfg(feature = "database")]
+pub use notifications::{ApprovalRequested, ApproverEmail};

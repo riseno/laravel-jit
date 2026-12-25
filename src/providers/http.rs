@@ -124,6 +124,11 @@ pub(crate) fn text(value: &Value) -> String {
         .map_or_else(|| value.to_string(), str::to_owned)
 }
 
+/// A secret as `Debug` shows it: whether it's set, never what it is.
+pub(crate) fn redacted(secret: &Option<String>) -> Option<&'static str> {
+    secret.as_ref().map(|_| "[redacted]")
+}
+
 /// A setting that's set to something other than blanks.
 pub(crate) fn filled(value: &Option<String>) -> Option<String> {
     value.clone().filter(|value| !value.trim().is_empty())

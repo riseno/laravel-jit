@@ -1,3 +1,5 @@
+use std::fmt;
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -17,6 +19,10 @@ use crate::{
 };
 
 const NAME: &str = "github";
+
+const API_URL: &str = "https://api.github.com";
+
+const MISSING: &str = "GITHUB_TOKEN, or GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY, or pass GitHubConfig::app to Jit::build";
 
 /// The REST API version the provider speaks.
 const API_VERSION: &str = "2026-03-10";
@@ -44,6 +50,48 @@ pub struct GitHubConfig {
     pub app_installation_id: Option<String>,
 }
 
+impl GitHubConfig {
+    /// A GitHub App's installation on github.com, for [`Jit::build`](crate::Jit::build):
+    /// the App's ID or client ID, its private key's PEM, and the installation's ID.
+    ///
+    /// The installation is required, so one App shared by many tenants only ever acts in the
+    /// tenant's own installation, whatever organization a call names.
+    #[must_use]
+    pub fn app(
+        app_id: impl ToString,
+        private_key: impl Into<String>,
+        installation_id: impl ToString,
+    ) -> Self {
+        Self {
+            url: API_URL.to_owned(),
+            token: None,
+            app_id: Some(app_id.to_string()),
+            app_private_key: Some(private_key.into()),
+            app_installation_id: Some(installation_id.to_string()),
+        }
+    }
+
+    /// The REST API, `https://HOST/api/v3` for GitHub Enterprise Server. The credentials are sent
+    /// there, so never take it from a tenant unchecked.
+    #[must_use]
+    pub fn url(mut self, url: impl Into<String>) -> Self {
+        self.url = url.into();
+        self
+    }
+}
+
+impl fmt::Debug for GitHubConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitHubConfig")
+            .field("url", &self.url)
+            .field("token", &http::redacted(&self.token))
+            .field("app_id", &self.app_id)
+            .field("app_private_key", &http::redacted(&self.app_private_key))
+            .field("app_installation_id", &self.app_installation_id)
+            .finish()
+    }
+}
+
 /// GitHub's REST API, as a token or a GitHub App's installations.
 ///
 /// An organization is a GitHub organization, a team is one of its teams by slug, and a user is a
@@ -69,6 +117,18 @@ enum Auth {
 impl GitHub {
     /// The operations GitHub supports: all of them.
     pub const CAPABILITIES: &[Operation] = &Operation::ALL;
+
+    /// Why the configured credentials can't be used, when they can't.
+    pub(crate) fn check(&self) -> Result<()> {
+        match &self.auth {
+            Auth::Missing => Err(Error::NotConfigured {
+                provider: NAME.to_owned(),
+                missing: MISSING,
+            }),
+            Auth::Invalid(message) => Err(Error::Invalid(message.clone())),
+            Auth::Token(_) | Auth::App { .. } => Ok(()),
+        }
+    }
 
     /// The provider the configuration describes. An App takes precedence over a token.
     #[must_use]
@@ -182,7 +242,7 @@ impl GitHub {
             Auth::Missing => {
                 return Err(Error::NotConfigured {
                     provider: NAME.to_owned(),
-                    missing: "GITHUB_TOKEN, or GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY",
+                    missing: MISSING,
                 });
             }
             Auth::Invalid(message) => return Err(Error::Invalid(message.clone())),
@@ -248,10 +308,17 @@ fn private_key(value: &str) -> Result<RsaKeyPair, String> {
         value.replace("\\n", "\n")
     } else {
         std::fs::read_to_string(value.trim())
-            .map_err(|error| format!("GITHUB_APP_PRIVATE_KEY can't be read: {error}"))?
+            .map_err(|error| {
+                format!(
+                    "GITHUB_APP_PRIVATE_KEY can't be read: {error}. Set it to the PEM, or to the path of a readable .pem file"
+                )
+            })?
     };
-    let invalid =
-        |reason: &str| format!("GITHUB_APP_PRIVATE_KEY isn't an RSA private key: {reason}");
+    let invalid = |reason: &str| {
+        format!(
+            "the GitHub App's private key isn't an RSA private key: {reason}. Generate a new one in the App's settings and pass its whole PEM"
+        )
+    };
     let pkcs1 = pem.contains("BEGIN RSA PRIVATE KEY");
     let body: String = pem
         .lines()

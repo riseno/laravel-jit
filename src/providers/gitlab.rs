@@ -1,3 +1,5 @@
+use std::fmt;
+
 use async_trait::async_trait;
 use laravel::config::Section;
 use laravel::http::Method;
@@ -11,6 +13,8 @@ use crate::{
 };
 
 const NAME: &str = "gitlab";
+
+const MISSING: &str = "GITLAB_TOKEN, or pass GitLabConfig::token to Jit::build";
 
 /// GitLab's roles by name, with their access levels.
 const LEVELS: [(&str, u16); 7] = [
@@ -34,6 +38,34 @@ pub struct GitLabConfig {
     pub token: Option<String>,
 }
 
+impl GitLabConfig {
+    /// A group, project or personal access token on gitlab.com, for
+    /// [`Jit::build`](crate::Jit::build).
+    #[must_use]
+    pub fn token(token: impl Into<String>) -> Self {
+        Self {
+            url: "https://gitlab.com".to_owned(),
+            token: Some(token.into()),
+        }
+    }
+
+    /// A self-hosted GitLab. The token is sent there, so never take it from a tenant unchecked.
+    #[must_use]
+    pub fn url(mut self, url: impl Into<String>) -> Self {
+        self.url = url.into();
+        self
+    }
+}
+
+impl fmt::Debug for GitLabConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitLabConfig")
+            .field("url", &self.url)
+            .field("token", &http::redacted(&self.token))
+            .finish()
+    }
+}
+
 /// GitLab's REST API v4, on gitlab.com or a self-hosted GitLab.
 ///
 /// An organization is a group, by its full path, a team is a subgroup by its path within the
@@ -48,6 +80,11 @@ pub struct GitLab {
 impl GitLab {
     /// The operations GitLab supports: all of them.
     pub const CAPABILITIES: &[Operation] = &Operation::ALL;
+
+    /// Why the configured credentials can't be used, when they can't.
+    pub(crate) fn check(&self) -> Result<()> {
+        self.request(Method::GET, "").map(drop)
+    }
 
     /// The provider the configuration describes.
     #[must_use]
@@ -101,7 +138,7 @@ impl GitLab {
     fn request(&self, method: Method, path: &str) -> Result<PendingRequest> {
         let token = self.token.as_deref().ok_or_else(|| Error::NotConfigured {
             provider: NAME.to_owned(),
-            missing: "GITLAB_TOKEN",
+            missing: MISSING,
         })?;
         Ok(client::base_url(&self.url)
             .request(method, path)

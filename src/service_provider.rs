@@ -143,7 +143,7 @@ impl ServiceProvider for JitServiceProvider {
 
         #[cfg(feature = "database")]
         {
-            crate::scheduler::schedule(app.schedule());
+            crate::grants::scheduler::schedule(app.schedule());
             app.migrations().add(crate::grants::migrations());
         }
     }

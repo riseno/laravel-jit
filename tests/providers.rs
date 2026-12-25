@@ -13,7 +13,8 @@ use common::{answer, ok, provider, routes, rsa_key, status};
 use laravel::http::{Method, client};
 use laravel::testing::prelude::*;
 use laravel_jit::{
-    Error, GrantRequest, Invitee, Jit, Permission, Provider, Subject, TeamRole, TeamSpec,
+    Error, GitLabConfig, GrantRequest, Invitee, Jit, Permission, Provider, Subject, TeamRole,
+    TeamSpec,
 };
 use tracing_subscriber::fmt::format::FmtSpan;
 
@@ -61,7 +62,9 @@ async fn refusals_are_typed_errors_on_every_provider(_app: Application) {
         assert!(matches!(&rejected, Error::Rejected { .. }), "{rejected:?}");
         assert_eq!(
             unauthorized.to_string(),
-            format!("{name} didn't accept the credentials (401): Bad credentials")
+            format!(
+                "{name} didn't accept the credentials (401): Bad credentials. Check the token, API token or App key, and replace it if it expired or was revoked"
+            )
         );
         // ...each says what it was, and responds with a status that fits.
         for (error, code, responds) in [
@@ -257,8 +260,13 @@ async fn tokens_stay_out_of_every_span_and_log_line(app: Application) {
     for name in ["github", "gitlab", "bitbucket"] {
         seen.extend(exercise(&*provider(name).await).await);
     }
-    // A grant whose access the provider refuses to end, which the expiry run logs...
+    // ...and the same calls with credentials passed at runtime...
     let jit = app.resolve::<Jit>().await;
+    let tenant = jit
+        .build(GitLabConfig::token(TENANT_TOKEN).url("https://gitlab.test"))
+        .unwrap();
+    seen.extend(exercise(&*tenant).await);
+    // A grant whose access the provider refuses to end, which the expiry run logs...
     jit.grant(
         GrantRequest::new("github", "acme")
             .repo("api")
@@ -278,7 +286,14 @@ async fn tokens_stay_out_of_every_span_and_log_line(app: Application) {
     assert!(text.contains("http_client"), "{text}");
     assert!(text.contains("couldn't be ended"), "{text}");
     let basic = STANDARD.encode(format!("ops@example.com:{BITBUCKET_API_TOKEN}"));
-    let secrets = [GITHUB_TOKEN, GITLAB_TOKEN, BITBUCKET_API_TOKEN, &basic].map(str::to_owned);
+    let secrets = [
+        GITHUB_TOKEN,
+        GITLAB_TOKEN,
+        TENANT_TOKEN,
+        BITBUCKET_API_TOKEN,
+        &basic,
+    ]
+    .map(str::to_owned);
     assert_kept_out(&text, &secrets);
     assert_kept_out(&seen.join("\n"), &secrets);
     let audit = format!(
@@ -289,6 +304,7 @@ async fn tokens_stay_out_of_every_span_and_log_line(app: Application) {
     assert_kept_out(&audit, &secrets);
 }
 
+const TENANT_TOKEN: &str = "glpat-leakcheckTenantToken";
 const INSTALLATION_TOKEN: &str = "ghs_leakcheckInstallationToken0123";
 const UNREADABLE_TOKEN: &str = "ghs_leakcheckUnreadableToken01234";
 const CONSUMER_SECRET: &str = "leakcheckBitbucketConsumerSecret";

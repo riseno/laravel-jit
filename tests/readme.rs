@@ -25,6 +25,10 @@ fn the_readme_code_is_tested() {
             "fn a_hotfix_grant_gives_write_access",
             include_str!("github.rs"),
         ),
+        (
+            "fn a_tenants_grant_goes_to_their_gitlab",
+            include_str!("runtime.rs"),
+        ),
     ] {
         let lines = block(needle);
         let tested: Vec<&str> = tests.lines().map(str::trim).collect();

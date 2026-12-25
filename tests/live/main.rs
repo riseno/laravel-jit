@@ -1,7 +1,7 @@
 //! The providers against real Git hosts, on throwaway accounts that the `JIT_LIVE_*` variables
 //! name: invitations, teams, repository access, and two-minute grants that the scheduler's own
 //! expiry task ends, with GitHub's nested teams, a team's repository access, grants that are
-//! extended, revoked and drift, and an invitation to a member besides. The README's "Live tests"
+//! extended, revoked and drift, and an invitation to a member besides. docs/api.md's "Live tests"
 //! says how to set the accounts up, and runs it:
 //!
 //! ```shell
@@ -9,7 +9,7 @@
 //! ```
 //!
 //! A test whose variables aren't set says which and passes. Each test first checks the accounts
-//! are set up as the README says, and fails with what to fix if they aren't. Each team it creates
+//! are set up as docs/api.md says, and fails with what to fix if they aren't. Each team it creates
 //! is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when it
 //! fails, as are leftovers from a run that crashed.
 
@@ -184,7 +184,7 @@ async fn provider(host: &Host) -> Arc<dyn Provider> {
     laravel_jit::provider(host.provider).await.unwrap()
 }
 
-// The setup: whether the second account is what the README asks for...
+// The setup: whether the second account is what docs/api.md asks for...
 
 fn user_var(host: &Host) -> String {
     format!("JIT_LIVE_{}_USER", host.provider.to_uppercase())

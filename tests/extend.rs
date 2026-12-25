@@ -113,7 +113,10 @@ async fn what_a_provider_doesnt_implement_is_unsupported(_app: Application) {
         ),
         "{error:?}"
     );
-    assert_eq!(error.to_string(), "gitea doesn't support grant_repo");
+    assert_eq!(
+        error.to_string(),
+        "gitea doesn't support grant_repo: check `Provider::supports` or `jit:capabilities gitea` first, and make this change on the host itself"
+    );
     assert!(!gitea.supports(Operation::GrantRepo));
 }
 

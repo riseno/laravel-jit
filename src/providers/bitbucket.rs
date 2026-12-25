@@ -1,3 +1,5 @@
+use std::fmt;
+
 use async_trait::async_trait;
 use laravel::config::Section;
 use laravel::http::Method;
@@ -10,6 +12,8 @@ use crate::http::{self, Tokens};
 use crate::{Error, Member, Operation, Permission, Provider, Receipt, RepoAccess, Result, Subject};
 
 const NAME: &str = "bitbucket";
+
+const MISSING: &str = "BITBUCKET_CONSUMER_KEY and BITBUCKET_CONSUMER_SECRET, BITBUCKET_EMAIL and BITBUCKET_API_TOKEN, or BITBUCKET_TOKEN, or pass BitbucketConfig::api_token to Jit::build";
 
 /// Where an OAuth consumer trades its key and secret for an access token.
 const TOKEN_URL: &str = "https://bitbucket.org/site/oauth2/access_token";
@@ -43,6 +47,43 @@ pub struct BitbucketConfig {
     pub api_token: Option<String>,
 }
 
+impl BitbucketConfig {
+    /// An Atlassian API token with Bitbucket scopes and its account's email, for
+    /// [`Jit::build`](crate::Jit::build). API tokens replaced Bitbucket's app passwords.
+    #[must_use]
+    pub fn api_token(email: impl Into<String>, api_token: impl Into<String>) -> Self {
+        Self {
+            url: "https://api.bitbucket.org/2.0".to_owned(),
+            token: None,
+            consumer_key: None,
+            consumer_secret: None,
+            email: Some(email.into()),
+            api_token: Some(api_token.into()),
+        }
+    }
+
+    /// Another address of the API. The credentials are sent there, so never take it from a tenant
+    /// unchecked.
+    #[must_use]
+    pub fn url(mut self, url: impl Into<String>) -> Self {
+        self.url = url.into();
+        self
+    }
+}
+
+impl fmt::Debug for BitbucketConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitbucketConfig")
+            .field("url", &self.url)
+            .field("token", &http::redacted(&self.token))
+            .field("consumer_key", &self.consumer_key)
+            .field("consumer_secret", &http::redacted(&self.consumer_secret))
+            .field("email", &self.email)
+            .field("api_token", &http::redacted(&self.api_token))
+            .finish()
+    }
+}
+
 /// Bitbucket Cloud's REST API 2.0.
 ///
 /// An organization is a workspace, by its slug, and a repository is a repository slug, or
@@ -72,6 +113,17 @@ impl Bitbucket {
         Operation::RevokeRepo,
         Operation::EffectiveAccess,
     ];
+
+    /// Why the configured credentials can't be used, when they can't.
+    pub(crate) fn check(&self) -> Result<()> {
+        match self.auth {
+            Auth::Missing => Err(Error::NotConfigured {
+                provider: NAME.to_owned(),
+                missing: MISSING,
+            }),
+            _ => Ok(()),
+        }
+    }
 
     /// The provider the configuration describes: an API token, else an OAuth consumer, else an
     /// access token.
@@ -127,7 +179,7 @@ impl Bitbucket {
             Auth::Missing => {
                 return Err(Error::NotConfigured {
                     provider: NAME.to_owned(),
-                    missing: "BITBUCKET_CONSUMER_KEY and BITBUCKET_CONSUMER_SECRET, BITBUCKET_EMAIL and BITBUCKET_API_TOKEN, or BITBUCKET_TOKEN",
+                    missing: MISSING,
                 });
             }
             Auth::Bearer(token) => request.token(token),

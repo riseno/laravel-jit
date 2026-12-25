@@ -1,3 +1,15 @@
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+pub(crate) mod http;
+
+#[cfg(feature = "bitbucket")]
+pub(crate) mod bitbucket;
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+pub(crate) mod credentials;
+#[cfg(feature = "github")]
+pub(crate) mod github;
+#[cfg(feature = "gitlab")]
+pub(crate) mod gitlab;
+
 use std::fmt;
 
 use async_trait::async_trait;
