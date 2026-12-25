@@ -332,7 +332,7 @@ impl GitHub {
             _ => "direct_member",
         };
         let mut body = match invitee {
-            Invitee::Email(email) => json!({ "email": email, "role": role }),
+            Invitee::Email(email) => json!({ "email": http::email(email)?, "role": role }),
             Invitee::Id(id) => json!({
                 "invitee_id": id.parse::<i64>().map_err(|_| Error::Invalid(format!("`{id}` isn't a GitHub user ID")))?,
                 "role": role,
@@ -803,7 +803,7 @@ impl Provider for GitHub {
             .query([("q", format!(r#""{email}" in:email"#))])
             .query([("per_page", "10")]);
         let found: Value = http::json(NAME, request).await?;
-        for user in found["items"].as_array().into_iter().flatten() {
+        for user in found["items"].as_array().into_iter().flatten().take(10) {
             let login = http::text(&user["login"]);
             let profile = self
                 .get(org, "/users/{login}", &[("login", &login)])
@@ -836,12 +836,13 @@ impl Provider for GitHub {
         }
     }
 
+    /// Takes an invitation they haven't accepted back too, unless it went to an email address.
     async fn remove_member(&self, org: &str, user: &str) -> Result<Receipt> {
         let request = self
             .api(
                 org,
                 Method::DELETE,
-                "/orgs/{org}/members/{user}",
+                "/orgs/{org}/memberships/{user}",
                 &[("org", org), ("user", user)],
             )
             .await?;

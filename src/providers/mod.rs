@@ -127,7 +127,8 @@ pub trait Provider: Send + Sync + 'static {
         Err(self.unsupported(Operation::Invite))
     }
 
-    /// Remove someone from the organization.
+    /// Remove someone from the organization. An invitation sent to their email address stays:
+    /// [`cancel_invitation`](Self::cancel_invitation) withdraws it.
     async fn remove_member(&self, org: &str, user: &str) -> Result<Receipt> {
         let _ = (org, user);
         Err(self.unsupported(Operation::RemoveMember))
@@ -145,7 +146,8 @@ pub trait Provider: Send + Sync + 'static {
         Err(self.unsupported(Operation::PendingInvitations))
     }
 
-    /// Withdraw an invitation, by the ID [`Invitation::id`] gives.
+    /// Withdraw an invitation, by the ID [`Invitation::id`] gives. Someone who accepted it, or
+    /// whom the host added at once, stays: [`remove_member`](Self::remove_member) removes them.
     async fn cancel_invitation(&self, org: &str, invitation: &str) -> Result<Receipt> {
         let _ = (org, invitation);
         Err(self.unsupported(Operation::CancelInvitation))
@@ -237,7 +239,8 @@ pub trait Provider: Send + Sync + 'static {
 
     /// The user with this email address, or `None` when the host doesn't show it to the
     /// credentials: see docs/api.md for what each host does. The answer is someone whose address
-    /// the host confirms, never the nearest match of a search.
+    /// the host confirms, never the nearest match of a search. It says whether an address has an
+    /// account, so don't answer it to just anyone.
     async fn find_user(&self, org: &str, email: &str) -> Result<Option<Member>> {
         let _ = (org, email);
         Err(self.unsupported(Operation::FindUser))
@@ -335,7 +338,8 @@ pub trait Provider: Send + Sync + 'static {
         Err(self.unsupported(Operation::FailedInvitations))
     }
 
-    /// [`invite`](Self::invite), with the host ending the membership on `expires_on`.
+    /// [`invite`](Self::invite), with the host ending the membership on `expires_on`. Someone
+    /// who's a member or invited already is a `409` when the host left their end date as it was.
     async fn invite_until(
         &self,
         org: &str,
@@ -366,7 +370,8 @@ pub trait Provider: Send + Sync + 'static {
         Err(self.unsupported(Operation::RepoInvitations))
     }
 
-    /// Withdraw an invitation to a repository, by the ID [`Invitation::id`] gives.
+    /// Withdraw an invitation to a repository, by the ID [`Invitation::id`] gives. Someone who
+    /// accepted it stays: [`revoke_repo`](Self::revoke_repo) removes them.
     async fn cancel_repo_invitation(
         &self,
         org: &str,
@@ -394,7 +399,33 @@ pub trait Provider: Send + Sync + 'static {
     /// Replace the token these credentials are with a new one, which the host answers once. The
     /// old one stops working at once, so store the new one before anything else. `org` is the
     /// group of a group access token, or `None` for a personal access token. It's sent once,
-    /// never retried.
+    /// never retried, and refused on a provider that rotated its token before.
+    ///
+    /// GitLab revokes the new token too when the old one asks again, so let one server at a time
+    /// rotate it, and read the token under the lock:
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "gitlab", feature = "database"))]
+    /// # async fn example(jit: &laravel_jit::Jit, id: i64) -> laravel::Result<()> {
+    /// # async fn stored_token(_: i64) -> laravel::Result<String> { Ok(String::new()) }
+    /// # async fn store_token(_: i64, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// use laravel::cache;
+    /// use laravel::time::ToSpan;
+    /// use laravel_jit::GitLabConfig;
+    ///
+    /// // `jit` is this package's cache store, which every server shares.
+    /// cache::store("jit")?
+    ///     .lock(&format!("rotate:{id}"), 3.minutes())
+    ///     .get(async || {
+    ///         let old = GitLabConfig::token(stored_token(id).await?);
+    ///         let rotated = jit.build(old.clone())?.rotate_token(None, None).await?;
+    ///         store_token(id, &rotated.token).await?;
+    ///         jit.forget(old);
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
     async fn rotate_token(
         &self,
         org: Option<&str>,

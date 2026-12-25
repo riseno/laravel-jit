@@ -102,6 +102,17 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether the provider refused a change, so it wasn't made. Anything else, such as a dropped
+    /// connection or a `500`, may have come after it was.
+    #[cfg(any(feature = "database", feature = "gitlab"))]
+    pub(crate) fn refused(&self) -> bool {
+        match self {
+            Self::Http { .. } => false,
+            Self::Api { status, .. } => (300..500).contains(status),
+            _ => true,
+        }
+    }
+
     /// Whether this is the provider's answer with this HTTP status.
     #[must_use]
     pub fn is_status(&self, code: u16) -> bool {

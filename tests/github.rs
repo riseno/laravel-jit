@@ -25,7 +25,7 @@ fn body(request: &client::Request) -> Value {
 async fn every_request_carries_the_token_and_the_api_version(_app: Application) {
     let http = client::fake().with(
         "*",
-        routes(&[("DELETE /orgs/acme/members/octocat", status(204))]),
+        routes(&[("DELETE /orgs/acme/memberships/octocat", status(204))]),
     );
 
     provider("github")
@@ -34,10 +34,10 @@ async fn every_request_carries_the_token_and_the_api_version(_app: Application) 
         .await
         .unwrap();
 
-    let sent = request(&http, "DELETE /orgs/acme/members/octocat");
+    let sent = request(&http, "DELETE /orgs/acme/memberships/octocat");
     assert_eq!(
         sent.url(),
-        "https://api.github.com/orgs/acme/members/octocat"
+        "https://api.github.com/orgs/acme/memberships/octocat"
     );
     assert!(sent.has_header("authorization", &format!("Bearer {GITHUB_TOKEN}")));
     assert!(sent.has_header("accept", "application/vnd.github+json"));
@@ -64,7 +64,7 @@ async fn members_and_invitations(_app: Application) {
             ),
             ("DELETE /orgs/acme/invitations/1", status(204)),
             ("DELETE /orgs/acme/invitations/2", status(404)),
-            ("DELETE /orgs/acme/members/octocat", status(204)),
+            ("DELETE /orgs/acme/memberships/octocat", status(204)),
         ]),
     );
     let github = provider("github").await;
@@ -508,7 +508,7 @@ async fn changes_that_could_happen_twice_arent_retried(_app: Application) {
     let http = client::fake()
         .with("api.github.com/orgs/acme/invitations", status(502))
         .with(
-            "api.github.com/orgs/acme/members/octocat",
+            "api.github.com/orgs/acme/memberships/octocat",
             client::sequence().push(503).push(204),
         )
         .prevent_stray_requests();

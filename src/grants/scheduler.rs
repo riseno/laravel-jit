@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use laravel::cache::LockTimeout;
 use laravel::container::Inject;
 use laravel::db::Values;
 use laravel::schedule::Schedule;
@@ -8,7 +9,7 @@ use laravel::stream::{self, StreamExt as _};
 use serde::Serialize;
 
 use crate::audit::{Action, Entry};
-use crate::grants::{Status, abort, due, lock, now, transition};
+use crate::grants::{Status, abort, due, locked, now, transition};
 use crate::{Grant, GrantStuck, Jit, JitConfig};
 
 /// Who the audit log says ended a grant that ran out.
@@ -95,11 +96,14 @@ impl Jit {
     /// which leaves it for the next run.
     async fn expire_one(&self, grant: &Grant) -> laravel::Result<Option<Grant>> {
         if grant.status != Status::Pending {
-            let ended = lock(grant)?
-                .get(|| self.end_locked(grant.id, Status::Expired, SCHEDULER))
-                .await?
-                .flatten();
-            return Ok(ended.transpose()?);
+            let ended = locked(grant, Duration::ZERO, || {
+                self.end_locked(grant.id, Status::Expired, SCHEDULER)
+            })
+            .await;
+            return match ended {
+                Err(error) if error.is::<LockTimeout>() => Ok(None),
+                ended => Ok(ended?.transpose()?),
+            };
         }
         let withdrawn = transition(
             grant.id,

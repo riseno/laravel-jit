@@ -20,8 +20,9 @@ impl Jit {
     /// # Errors
     ///
     /// Fails with the policy's denial, a `403` for the requester, a `404` for an unknown grant, a
-    /// `409` for one that isn't pending or ran out while it waited, and with the provider's error
-    /// when it refuses to apply the grant, which is then `failed`.
+    /// `409` for one that isn't pending, ran out while it waited, or has no expiry once
+    /// `JIT_ALLOW_FOREVER` is off, and with the provider's error when it refuses to apply the
+    /// grant, which is then `failed`.
     pub async fn approve<U, M>(
         &self,
         id: i64,
@@ -51,6 +52,14 @@ impl Jit {
             return Err(abort(
                 409,
                 format!("Grant {id} ran out while it waited for approval."),
+            ));
+        }
+        if grant.expires_at.is_none() && !laravel::config().section::<JitConfig>().allow_forever {
+            return Err(abort(
+                409,
+                format!(
+                    "Grant {id} has no expiry, which needs JIT_ALLOW_FOREVER, and it's off now."
+                ),
             ));
         }
         let claimed = transition(

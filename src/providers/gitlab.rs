@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use laravel::config::Section;
@@ -77,6 +78,9 @@ impl fmt::Debug for GitLabConfig {
 pub struct GitLab {
     url: String,
     token: Option<String>,
+    /// Whether the token was rotated, or may have been: GitLab revokes the new one too when the
+    /// old one asks again.
+    rotated: AtomicBool,
 }
 
 impl GitLab {
@@ -126,6 +130,7 @@ impl GitLab {
         Self {
             url: format!("{}/api/v4", config.url.trim_end_matches('/')),
             token: http::filled(&config.token),
+            rotated: AtomicBool::new(false),
         }
     }
 
@@ -299,6 +304,9 @@ impl GitLab {
             }
             response => response?,
         };
+        if response.status == 202 {
+            return Err(queued());
+        }
         Ok(http::receipt(&response, None))
     }
 
@@ -348,7 +356,8 @@ impl GitLab {
         Ok(http::receipt(&response, None))
     }
 
-    /// Invite to a group or a project, which `place` says.
+    /// Invite to a group or a project, which `place` says. Someone who's there or invited already
+    /// is fine, unless they were to stay only until `expires_on`, which GitLab didn't set.
     async fn send_invitation(
         &self,
         place: &str,
@@ -358,7 +367,7 @@ impl GitLab {
         expires_on: Option<Date>,
     ) -> Result<Invitation> {
         let to = match invitee {
-            Invitee::Email(email) => json!({ "email": email }),
+            Invitee::Email(email) => json!({ "email": http::email(email)? }),
             Invitee::Id(user) | Invitee::Username(user) => {
                 json!({ "user_id": self.user_id(user).await? })
             }
@@ -382,16 +391,30 @@ impl GitLab {
             failed_reason: None,
             request_id: http::request_id(&response),
         };
+        if answer["queued_users"]
+            .as_object()
+            .is_some_and(|users| !users.is_empty())
+        {
+            return Err(queued());
+        }
         // GitLab answers `201` with `"status": "error"` and a message for each invitee it refused...
         if answer["status"] != "error" {
             return Ok(invited);
         }
         let message = answer["message"].to_string();
         if message.contains("already") {
-            return Ok(Invitation {
-                id: None,
-                ..invited
-            });
+            return if expires_on.is_none() {
+                Ok(Invitation {
+                    id: None,
+                    ..invited
+                })
+            } else {
+                Err(Error::Conflict {
+                    provider: NAME.to_owned(),
+                    message: "they're a member or invited already, and their end date wasn't set"
+                        .to_owned(),
+                })
+            };
         }
         Err(Error::Api {
             provider: NAME.to_owned(),
@@ -526,6 +549,15 @@ impl GitLab {
         })
         .await
     }
+}
+
+/// GitLab holds a promotion to a paid role until an administrator approves it, where it's set up
+/// so, and answers as if it were made.
+fn queued() -> Error {
+    Error::Invalid(
+        "GitLab queued this for an administrator, so it gave no access: have them reject it under Role Promotions, or it's given once they approve it, and nothing here ends it"
+            .to_owned(),
+    )
 }
 
 /// The level of a role by its name, or its number.
@@ -789,7 +821,8 @@ impl Provider for GitLab {
     }
 
     /// Self-rotation, which the token needs the `api` or `self_rotate` scope for. GitLab revokes
-    /// the whole family of tokens when a revoked one is rotated again.
+    /// the whole family of tokens when a revoked one is rotated again, so this fails once it was
+    /// rotated here, or may have been. Without `expires_on`, GitLab may give the new one a week.
     async fn rotate_token(
         &self,
         org: Option<&str>,
@@ -806,7 +839,17 @@ impl Provider for GitLab {
         .json(http::without_nulls(
             json!({ "expires_at": expires_on.map(|date| date.to_string()) }),
         ));
-        let answer = http::send_once(NAME, request).await?;
+        if self.rotated.swap(true, Ordering::SeqCst) {
+            return Err(Error::Invalid(
+                "this token was rotated already, or may have been, and asking again would have GitLab revoke the new one too: use the new one, or make another on GitLab"
+                    .to_owned(),
+            ));
+        }
+        let answer = http::send_once(NAME, request).await.inspect_err(|error| {
+            if error.refused() || error.is_status(503) {
+                self.rotated.store(false, Ordering::SeqCst);
+            }
+        })?;
         let rotated: Value = http::decode(NAME, &answer)?;
         let token = http::optional(&rotated["token"]).ok_or_else(|| Error::Api {
             provider: NAME.to_owned(),
@@ -1019,12 +1062,15 @@ impl Provider for GitLab {
             .redact_url()
             .query([("search", email), ("per_page", "10")]);
         let found: Vec<Value> = http::json(NAME, request).await?;
+        let is = |known: &Value| {
+            known
+                .as_str()
+                .is_some_and(|known| known.eq_ignore_ascii_case(email))
+        };
+        // Anyone can sign up with someone's address, which an administrator sees before it's
+        // confirmed, while only a confirmed one can be public...
         let has = |user: &Value| {
-            ["email", "public_email"].iter().any(|field| {
-                user[*field]
-                    .as_str()
-                    .is_some_and(|known| known.eq_ignore_ascii_case(email))
-            })
+            is(&user["public_email"]) || (is(&user["email"]) && user["confirmed_at"].is_string())
         };
         let user_of = |user: &Value| Member {
             id: http::text(&user["id"]),

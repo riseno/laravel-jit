@@ -969,6 +969,12 @@ async fn a_token_is_rotated_once(_app: Application) {
         );
     let gitlab = provider("gitlab").await;
 
+    // A `503` isn't retried: a second rotation would revoke every token of the family...
+    let error = gitlab.rotate_token(Some("acme"), None).await.unwrap_err();
+    assert!(error.is_status(503), "{error:?}");
+    http.assert_sent_count(1);
+
+    // ...and as nothing was rotated, asking again is fine.
     let rotated = gitlab
         .rotate_token(None, Some(date(2027, 3, 1)))
         .await
@@ -976,10 +982,6 @@ async fn a_token_is_rotated_once(_app: Application) {
     assert_eq!(rotated.token, "glpat-new");
     assert_eq!(rotated.expires_on, Some(date(2027, 3, 1)));
     assert!(!format!("{rotated:?}").contains("glpat-new"));
-
-    // A `503` isn't retried: a second rotation would revoke every token of the family...
-    let error = gitlab.rotate_token(Some("acme"), None).await.unwrap_err();
-    assert!(error.is_status(503), "{error:?}");
     http.assert_sent_count(2);
 }
 

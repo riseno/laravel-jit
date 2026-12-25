@@ -60,7 +60,7 @@ For `health`, a GitHub App's installation is read: it has to be on the organizat
 
 `custom_roles` and `role_permissions` are GitHub Enterprise Cloud's: another plan answers `404` or `422`, which is the error you get. They need Organization **Custom repository roles: Read**, or the `admin:org` scope. `failed_invitations` needs what invitations do.
 
-Only a member of the organization can be added to a team: `add_team_member` refuses anyone else, as GitHub would invite them to the whole organization. A user outside the organization gets an invitation to the repository rather than access, which they have once they accept it. Removing a user also withdraws the repository invitations they haven't accepted. GitHub deletes a removed collaborator's private forks of the repository, so revoking access does too.
+Only a member of the organization can be added to a team: `add_team_member` refuses anyone else, as GitHub would invite them to the whole organization. A user outside the organization gets an invitation to the repository rather than access, which they have once they accept it. Removing a user also withdraws the repository invitations they haven't accepted. `remove_member` withdraws their invitation to the organization too, but one sent to an email address stays until `cancel_invitation`. GitHub deletes a removed collaborator's private forks of the repository, so revoking access does too.
 
 ### GitLab
 
@@ -73,15 +73,15 @@ GITLAB_TOKEN=                   # a group, project or personal access token
 
 The token needs the `api` scope. A group access token with the Owner role covers the group, its subgroups and its projects. A personal access token acts with its user's roles: Owner of the group for invitations and members, and Maintainer of a project for its members and for sharing it with a group.
 
-For `health`, the token needs the `api` scope and to be active, and `expires_on` is when it stops. `find_user` finds public addresses, and with an administrator's token on a self-managed GitLab private ones too. `repositories` lists a group's projects and its subgroups', `all_repositories` every project the token's user is a member of, and `all_groups` every group it sees.
+For `health`, the token needs the `api` scope and to be active, and `expires_on` is when it stops. It says nothing about `org`: list its `repositories` to see whether the token reaches it. `find_user` finds public addresses, and with an administrator's token on a self-managed GitLab private ones too, once they're confirmed: anyone can sign up with someone else's. `repositories` lists a group's projects and its subgroups', `all_repositories` every project the token's user is a member of, and `all_groups` every group it sees.
 
 `add_member` gives a group or subgroup membership any level, and `grant_repo_until` a project one. GitLab removes each on its date. Without a date, a membership that has one keeps it, and a project shared with a group again keeps the share's.
 
-A custom role (Ultimate) is written `developer:7`: its base role and the member role's ID, as `custom_roles` answers it. It's read back the same way, so a grant puts it back when it ends. It goes to users, by `grant_repo`, `add_member` and invitations, not to a group a project is shared with. A team grant refuses a member who has one, as a team role couldn't put it back. An approval rule that lets `Write` and below through holds custom roles back, as `Write` covers none. `custom_roles` reads the group's on gitlab.com, which takes its Owner, and a self-managed instance's own, which takes an administrator. `role_permissions` comes from GraphQL.
+A custom role (Ultimate) is written `developer:7`: its base role and the member role's ID, as `custom_roles` answers it. It's read back the same way, so a grant puts it back when it ends. It goes to users, by `grant_repo`, `add_member` and invitations, not to a group a project is shared with. A team grant refuses a member who has one, as a team role couldn't put it back. An approval rule that lets `Write` and below through holds custom roles back, as `Write` covers none. `custom_roles` reads the group's on gitlab.com, which takes its Owner, and a self-managed instance's own, which takes an administrator. `role_permissions` comes from GraphQL. A role can be deleted once nobody has it, as while a grant replaces it: ending that grant then removes the access. An approver sees only `developer:7`, so show them what `custom_roles` says it holds.
 
-`rotate_token(None, expires_on)` rotates a personal access token, and `rotate_token(Some(group), ..)` a group access token; a project access token isn't covered. The token needs the `api` or `self_rotate` scope. The request is sent once, never retried, as GitLab revokes every token of the family when a revoked one is rotated again. If the answer is lost, the new token is too: make another on GitLab. The registered provider and `Jit::build`'s keep the old token, so store the new one, then build with it and `forget` the old.
+`rotate_token(None, expires_on)` rotates a personal access token, and `rotate_token(Some(group), ..)` a group access token; a project access token isn't covered. The token needs the `api` or `self_rotate` scope. The request is sent once, never retried, as GitLab revokes every token of the family when a revoked one is rotated again. So a provider refuses to rotate its token again once it did, or once an answer was lost, and with several servers, rotate under a lock, as the README shows. If the answer is lost, the new token is too: make another on GitLab. Without `expires_on`, GitLab may give the new token a week. The registered provider and `Jit::build`'s keep the old token, so store the new one, then build with it and `forget` the old.
 
-An email address gets an invitation, which `cancel_invitation` withdraws by the address. A user GitLab knows joins at once. A team that a project is shared with is a group's full path, such as `acme/backend`, as a bare `backend` is someone else's top-level group, and sharing a project with a group again changes its level. Deleting a subgroup schedules it for deletion after GitLab's retention period.
+An email address gets an invitation, which `cancel_invitation` withdraws by the address. A user GitLab knows joins at once, by their address too, and `cancel_invitation` doesn't remove them. An invitation goes to one address: a list is refused. Inviting someone who's a member already sets their role, and their end date to the one given or to none. When GitLab leaves the end date as it was, `invite_until`, and `invite_to_repo` with a date, fail with a `409`. Where an administrator approves promotions, GitLab queues the change and gives nothing: that's an error, and the administrator must reject it, as nothing here ends what they approve later. A team that a project is shared with is a group's full path, such as `acme/backend`, as a bare `backend` is someone else's top-level group, and sharing a project with a group again changes its level. Deleting a subgroup schedules it for deletion after GitLab's retention period.
 
 ### Bitbucket Cloud
 
@@ -129,7 +129,7 @@ What each built-in provider supports, as `Provider::capabilities()` and `jit:cap
 | Operation | GitHub | GitLab | Bitbucket Cloud |
 | --- | --- | --- | --- |
 | `invite` (email, username or ID) | `POST /orgs/{org}/invitations` | `POST /groups/:id/invitations` | Unsupported |
-| `remove_member` | `DELETE /orgs/{org}/members/{user}` | `DELETE /groups/:id/members/:user_id` | Unsupported |
+| `remove_member` | `DELETE /orgs/{org}/memberships/{user}`, which takes an invitation to them back too | `DELETE /groups/:id/members/:user_id` | Unsupported |
 | `members` | `GET /orgs/{org}/members` | `GET /groups/:id/members` | `GET /workspaces/{workspace}/members` |
 | `pending_invitations` | `GET /orgs/{org}/invitations` | `GET /groups/:id/invitations` | Unsupported |
 | `cancel_invitation` | `DELETE /orgs/{org}/invitations/{id}` | `DELETE /groups/:id/invitations/:email` | Unsupported |
@@ -164,7 +164,7 @@ What each built-in provider supports, as `Provider::capabilities()` and `jit:cap
 | `role_permissions` | `GET /orgs/{org}/repository-fine-grained-permissions` and `organization-fine-grained-permissions` | GraphQL `memberRolePermissions` | Unsupported |
 | `rotate_token` | Unsupported | `POST /personal_access_tokens/self/rotate`, or a group's `access_tokens/self/rotate` | Unsupported |
 
-`repositories`, `projects`, `all_repositories` and `all_groups` answer a `Page` of up to 100: pass its `next` as the cursor. `repo_invitation` answers `Pending`, `Expired`, `Accepted` or `Cancelled`, the last for one withdrawn or declined.
+`repositories`, `projects`, `all_repositories` and `all_groups` answer a `Page` of up to 100: pass its `next` as the cursor, up to page 1,000, past which it fails. `repo_invitation` answers `Pending`, `Expired`, `Accepted` or `Cancelled`, the last for one withdrawn or declined.
 
 ## Permissions
 
@@ -207,7 +207,7 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 | `Connection` | A grant's connection gave no usable credentials | 500 |
 | `UnknownProvider` | No provider has that name | 404 |
 | `NotConfigured` | Credentials are missing | 500 |
-| `Invalid` | The input or a credential can't be used | 422 |
+| `Invalid` | The input or a credential can't be used, or the host queued the change | 422 |
 | `RateLimited` | The host's rate limit ran out, until `reset_at` | 503 |
 | `Unauthorized` | `401`: wrong, expired or revoked credentials | 502 |
 | `Forbidden` | `403`: a permission is missing | 502 |
@@ -245,7 +245,7 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 
 ## The fake
 
-`Jit::fake()` returns a `JitFake`. From then on `Jit::provider`, `Jit::build` and grants answer from memory, without checking credentials. It panics when `APP_ENV` is `production`.
+`Jit::fake()` returns a `JitFake`. From then on `Jit::provider`, `Jit::build` and grants answer from memory, without checking credentials. It panics when `APP_ENV` starts with `prod`, in any case.
 
 | Method | Does |
 | --- | --- |

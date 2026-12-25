@@ -241,6 +241,21 @@ fn github(
                 missing()
             }
         }
+        ("GET", ["orgs", _, "members"]) => ok(state
+            .members
+            .iter()
+            .map(|id| json!({ "id": id, "login": state.users[id] }))
+            .collect::<Vec<_>>()
+            .into()),
+        // A member only, while `memberships` below takes an invitation back too, as GitHub says...
+        ("DELETE", ["orgs", _, "members", login]) => match user(state, login) {
+            Some(id) if state.members.remove(&id) => status(204),
+            _ => missing(),
+        },
+        ("DELETE", ["orgs", _, "memberships", login]) => match user(state, login) {
+            Some(id) if state.members.remove(&id) | state.invited.remove(&id) => status(204),
+            _ => missing(),
+        },
         ("GET", ["orgs", org, "memberships", login]) => match user(state, login) {
             Some(id) if state.members.contains(&id) => {
                 ok(json!({ "state": "active", "role": "member", "organization": { "login": org } }))

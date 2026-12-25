@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use laravel::cache::{self, Lock, LockTimeout};
@@ -10,7 +10,7 @@ use crate::audit::{Action, Entry};
 use crate::error::plain;
 pub(crate) use crate::models::grant::GrantRow;
 pub use crate::models::grant::{Grant, GrantRequest, Status, Target};
-use crate::{Error, Jit, JitConfig, Named, Operation, Provider, Subject, TeamRole};
+use crate::{Error, Jit, JitConfig, Named, Operation, Permission, Provider, Subject, TeamRole};
 
 pub(crate) mod approvals;
 pub(crate) mod connections;
@@ -89,7 +89,7 @@ pub(crate) const LOCKS: &str = "jit";
 /// The lock under which one change at a time applies or ends a subject's access to a target, on
 /// every server, however each grant names them. It outlasts the provider's calls, which give up
 /// after a minute or two each.
-pub(crate) fn lock(grant: &Grant) -> laravel::Result<Lock> {
+fn lock(grant: &Grant) -> laravel::Result<Lock> {
     let name = digest(&SHA256, key(grant).as_bytes())
         .as_ref()
         .iter()
@@ -97,6 +97,52 @@ pub(crate) fn lock(grant: &Grant) -> laravel::Result<Lock> {
             format!("{name}{byte:02x}")
         });
     Ok(cache::store(LOCKS)?.lock(&name, Duration::from_secs(900)))
+}
+
+/// How often a lock that the database couldn't take or release is tried again.
+const TRIES: usize = 10;
+
+/// Run `work` under the grant's [`lock`], once, after waiting up to `wait` for it, which fails
+/// with [`LockTimeout`]. Servers that take and release one lock at the same moment can deadlock
+/// on MySQL, which fails one of them, so both are tried again.
+pub(crate) async fn locked<T, F>(
+    grant: &Grant,
+    wait: Duration,
+    work: impl Fn() -> F,
+) -> laravel::Result<T>
+where
+    F: Future<Output = laravel::Result<T>>,
+{
+    let done = Mutex::new(None);
+    let take_done = || done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let mut tries = 0;
+    loop {
+        // A new owner each time, as a failed try releases its lock in the background...
+        let lock = lock(grant)?;
+        let ran = lock
+            .block(wait)
+            .get(|| async {
+                let result = work().await;
+                *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                Ok(())
+            })
+            .await;
+        tries += 1;
+        match (take_done(), ran) {
+            (Some(result), Ok(())) => return result,
+            (Some(result), Err(error)) => {
+                laravel::report(error);
+                for _ in 0..TRIES {
+                    if lock.release().await.is_ok() {
+                        break;
+                    }
+                }
+                return result;
+            }
+            (None, Err(error)) if error.is::<LockTimeout>() || tries == TRIES => return Err(error),
+            (None, _) => {}
+        }
+    }
 }
 
 /// What a grant gives access to and to whom, the same for every grant of the same access: by the
@@ -270,14 +316,15 @@ fn still_prior(provider: &dyn Provider, grant: &Grant, held: Option<String>) -> 
     }
 }
 
-/// Whether the provider refused a change, so it wasn't made. Anything else, such as a dropped
-/// connection or a `500`, may have come after it was.
-fn refused(error: &Error) -> bool {
-    match error {
-        Error::Http { .. } => false,
-        Error::Api { status, .. } => (300..500).contains(status),
-        _ => true,
-    }
+/// Whether the host refused `access` because it doesn't have it anymore: a custom role, which it
+/// lets go once nobody holds it, as nobody does while a grant replaces it.
+fn role_is_gone(target: &Target, access: &str, error: &Error) -> bool {
+    matches!(
+        (target, Permission::from(access)),
+        (Target::Repo(_), Permission::Native(_))
+    ) && [400, 404, 422]
+        .into_iter()
+        .any(|status| error.is_status(status))
 }
 
 /// Refuse a request whose names can't be the host's, or don't fit what keeps them.
@@ -483,10 +530,7 @@ impl Jit {
     /// Apply a grant that's `applying`, and make it `active`, or `failed` when the provider
     /// refuses, or another change to the subject's access to the target holds it up too long.
     pub(crate) async fn apply(&self, grant: Grant, actor: &str) -> laravel::Result<Grant> {
-        let applied = lock(&grant)?
-            .block(WAIT)
-            .get(|| self.apply_locked(&grant, actor))
-            .await;
+        let applied = locked(&grant, WAIT, || self.apply_locked(&grant, actor)).await;
         match applied {
             Err(error) if error.is::<LockTimeout>() => {
                 self.fail(&grant, actor, &error.to_string()).await?;
@@ -616,7 +660,7 @@ impl Jit {
     async fn undo(&self, id: i64, actor: &str, error: &Error) -> laravel::Result<()> {
         let grant = self.find_or_fail(id).await?;
         let message = error.to_string();
-        if refused(error) {
+        if error.refused() {
             return self.fail(&grant, actor, &message).await;
         }
         match self.withdraw(&grant).await? {
@@ -734,19 +778,26 @@ impl Jit {
             let enough = kept.as_deref().is_some_and(|kept| {
                 let covers =
                     |held: &str, wanted: &str| covers(&*provider, &grant.target, held, wanted);
-                if grant.remove_prior {
+                match &held {
                     // Removing only lowers what's there, to what their other grants give...
-                    held.as_deref().is_none_or(|held| covers(kept, held))
-                } else {
-                    covers(kept, &grant.access()) || Some(kept) == held.as_deref()
+                    Some(held) if grant.remove_prior => covers(kept, held),
+                    // ...or an invitation to it, which isn't listed, and may be for more.
+                    _ => covers(kept, &grant.access()) || Some(kept) == held.as_deref(),
                 }
             });
             if enough {
                 return unchanged(kept, prior);
             }
-            let receipt = match &kept {
-                Some(kept) => give(&*provider, &named, kept).await?,
-                None => take(&*provider, &named).await?,
+            let (kept, prior, receipt) = match kept {
+                None => (None, prior, take(&*provider, &named).await?),
+                Some(kept) => match give(&*provider, &named, &kept).await {
+                    Ok(receipt) => (Some(kept), prior, receipt),
+                    Err(error) if role_is_gone(&grant.target, &kept, &error) => {
+                        tracing::warn!(grant = grant.id, role = kept, %error, "A custom role couldn't be put back, so the access was removed");
+                        (None, None, take(&*provider, &named).await?)
+                    }
+                    Err(error) => return Err(error),
+                },
             };
             Ok::<_, Error>(Ended {
                 kept,
@@ -760,7 +811,8 @@ impl Jit {
 
     /// End grant `id`, under its lock, unless it has ended, or isn't due when it's to expire,
     /// which is `None`. When the provider refuses, the grant keeps its status with the error and
-    /// another attempt counted, and the inner result is the provider's error.
+    /// another attempt counted, and the inner result is the provider's error. One that was to be
+    /// revoked has run out then, so it's tried again.
     pub(crate) async fn end_locked(
         &self,
         id: i64,
@@ -790,6 +842,11 @@ impl Jit {
             match self.withdraw(&grant).await? {
                 Ok(ended) => ended,
                 Err(error) => {
+                    if !grant.ran_out(now()) && status == Status::Revoked {
+                        // Someone wants it over, so the expiry runs try from now on...
+                        transition(id, &[grant.status], Values::new().set("expires_at", now()))
+                            .await?;
+                    }
                     self.stuck(&grant, actor, &error.to_string()).await?;
                     return Ok(Some(Err(error)));
                 }
@@ -954,9 +1011,8 @@ impl Jit {
     /// # Errors
     ///
     /// Fails with a `404` for an unknown grant, a `423` when another change to the access takes too
-    /// long, and with the provider's error when it can't end the access, which the grant keeps.
-    /// The expiry run tries a grant with an expiry again. One that lasts forever isn't tried
-    /// again, so revoke it again.
+    /// long, and with the provider's error when it can't end the access. The grant keeps it then,
+    /// with its expiry moved to now, even one that lasts forever, so the expiry runs try again.
     pub async fn revoke(&self, id: i64, actor: &str) -> laravel::Result<Grant> {
         self.end_early(id, actor, false).await
     }
@@ -965,7 +1021,10 @@ impl Jit {
     /// access to the target rather than put back what they had before, even access the grant
     /// didn't give. What their other active grants there give stays. If the host refuses, later
     /// tries remove it too. A pending grant is only withdrawn, and one that has ended is returned
-    /// as it is.
+    /// as it is, with what they had before put back: [`Grant::remove_prior`] says whether this
+    /// removed it, which another server's expiry run may have come before. When it's `false` and
+    /// they are to have nothing, call [`Provider::revoke_repo`] or
+    /// [`Provider::remove_team_member`] through the grant's own connection.
     ///
     /// # Errors
     ///
@@ -978,15 +1037,13 @@ impl Jit {
         let grant = self.find_or_fail(id).await?;
         match grant.status {
             Status::Active | Status::Applying => {
-                let ended = lock(&grant)?
-                    .block(WAIT)
-                    .get(|| async {
-                        if remove {
-                            self.forget_prior(&self.find_or_fail(id).await?).await?;
-                        }
-                        self.end_locked(id, Status::Revoked, actor).await
-                    })
-                    .await?;
+                let ended = locked(&grant, WAIT, || async {
+                    if remove {
+                        self.forget_prior(&self.find_or_fail(id).await?).await?;
+                    }
+                    self.end_locked(id, Status::Revoked, actor).await
+                })
+                .await?;
                 match ended {
                     Some(ended) => Ok(ended?),
                     None => self.find_or_fail(id).await,

@@ -149,6 +149,7 @@ pub async fn members(jit: Inject<Jit>, tenant: Tenant) -> laravel::Result<()> {
 - Runtime credentials never fall back to the environment's. Incomplete ones fail at `build`.
 - A private key passed here must be the PEM. A file path is read only from `GITHUB_APP_PRIVATE_KEY`.
 - The `Debug` output of each config shows `[redacted]` for every secret.
+- A GitHub App's installation ID isn't a secret, and your App's key works for every one of its installations. Don't take an ID from a tenant's form or the setup redirect alone: check that the person sees that installation, with GitHub's `GET /user/installations` and their own sign-in, or one tenant reaches another's organization.
 - `url` is where the secret is sent, and your server connects to it. Check any address a tenant gives you before you use it, and refuse one inside your own network. Requests never follow a redirect or a next page to another host.
 - Bitbucket has replaced app passwords with API tokens, so there is no app password constructor.
 
@@ -205,6 +206,8 @@ bitbucket.remove_team_member("acme", "developers", "557058:abc").await?;
 Invitations to one repository, the ones that failed, custom roles and token rotation:
 
 ```rust
+use laravel::cache;
+
 // GitLab invites to a project by email too, and can end a membership on a date.
 gitlab.invite_to_repo("acme", "api", &Invitee::Email("taylor@example.com".into()), &Permission::Write, None).await?;
 gitlab.invite_until("acme", &Invitee::Email("jess@example.com".into()), &Permission::Read, date(2027, 1, 31)).await?;
@@ -220,11 +223,18 @@ for role in gitlab.custom_roles("acme").await? {
 }
 gitlab.role_permissions("acme").await?;              // what a custom role can hold
 
-// GitLab: the old token stops working at once, so store the new one first.
-let rotated = gitlab.rotate_token(None, Some(date(2027, 6, 30))).await?;
-store(&rotated.token).await?;
-jit.forget(GitLabConfig::token(old_token));
+// GitLab: the old token stops working at once, so store the new one first. One server at a time,
+// as rotating the old one again has GitLab revoke the new one too.
+cache::store("jit")?.lock("rotate:organization-42", 3.minutes()).get(async || {
+    let old = GitLabConfig::token(stored_token().await?);   // read under the lock
+    let rotated = jit.build(old.clone())?.rotate_token(None, Some(date(2027, 6, 30))).await?;
+    store_token(&rotated.token).await?;
+    jit.forget(old);
+    Ok(())
+}).await?;
 ```
+
+Withdrawing an invitation doesn't remove someone who accepted it, and a known user or address may join at once: `remove_member` and `revoke_repo` remove them. `find_user` tells whoever sees its answer that an address has an account, so keep it behind your own authorization and a rate limit.
 
 Which host can do what, and who each finds by email, is in [docs/api.md](docs/api.md#capabilities). `Jit::fake` answers all of these.
 
@@ -238,6 +248,10 @@ laravel-jit = { version = "0.1", default-features = false, features = ["github",
 
 `Jit::provider`, `Jit::build` and `Jit::fake` work as above. With the feature on, calling a provider still stores nothing and schedules nothing: only `Jit::grant` does. What grants do is then yours to do:
 
+- Authorize the call. No approval rule, `JIT_MAX_DURATION` or `JIT_DRY_RUN` applies to it: a provider always asks the host.
+- Pass a permission that came as text through `provider.parse_permission(..)` before you check it, so GitLab's `owner` or `50` is `Admin`. A custom role stays `Native`, and `custom_roles` says what it holds.
+- `grant_repo` and `add_member` replace what someone has, so they can lower it too: `covers` compares the two.
+- An `Error::Http`, or an `Error::Api` with a `5xx`, may come after the host made the change. Look, or take it back.
 - Read `repo_access` or `team_members` before you give access, if ending it should put something back.
 - End access with `revoke_repo` or `remove_team_member`, and try again when the host refuses. Removing what's already gone isn't an error.
 - Keep two changes to one person's access apart, and remember that names can change hands: `identify` gives the host's lasting ID, and `current_name` what it's called now.
@@ -279,9 +293,9 @@ For grants of several days, raise `JIT_MAX_DURATION`, as in `10080` for a week. 
 jit.grant(request.forever()).await?;   // or `jit:grant .. --forever`
 ```
 
-It stays until it's revoked, and `Grant::expires_at` is `None`. The scheduler never ends it, and doesn't retry a revoke the host refused: revoke it again. An approval rule sees `request.forever`.
+It stays until it's revoked, and `Grant::expires_at` is `None`. The scheduler never ends it, unless you revoked it and the host refused: then it tries again. An approval rule sees `request.forever`, and one that's pending can't be approved once `JIT_ALLOW_FOREVER` is off. A pending one waits until someone approves, denies or revokes it.
 
-Before applying a grant, the crate reads the subject's direct access to the target. When they already have what the grant gives, nothing changes, and nothing changes when it ends either. Otherwise the grant records what they had, and ending it puts that back, or removes their access when they had none. Access through the organization, a parent team or another team isn't touched. If someone lowered or took away what the subject had while the grant ran, ending it doesn't give that back.
+Before applying a grant, the crate reads the subject's direct access to the target. When they already have what the grant gives, nothing changes, and nothing changes when it ends either. Otherwise the grant records what they had, and ending it puts that back, or removes their access when they had none, or when it was a custom role that's been deleted since. Access through the organization, a parent team or another team isn't touched. If someone lowered or took away what the subject had while the grant ran, ending it doesn't give that back.
 
 A grant keeps the host's lasting IDs for its target and subject, so it still ends once either is renamed, and never touches whoever took the old name. Bitbucket has no such IDs for projects and groups. A repository that has left the organization can't be ended by its credentials: that grant stays active, and [alerts](#expiry-extension-and-revocation).
 
@@ -334,11 +348,15 @@ A grant waits as `pending` when `JIT_REQUIRE_APPROVAL=true`, or when a rule says
 ```rust
 providers.add(
     laravel_jit::JitServiceProvider::new()
-        .approval_when(|request| !laravel_jit::Permission::Write.covers(&request.permission)),
+        .approval_when(|request| {
+            request.forever
+                || matches!(request.target, Some(laravel_jit::Target::Team(_)))
+                || !laravel_jit::Permission::Write.covers(&request.permission)
+        }),
 );
 ```
 
-Here everything `Write` doesn't cover waits, which includes custom roles, whose names don't say what they give. Asking whether the request covers `Maintain` would let those through.
+Here everything `Write` doesn't cover waits, which includes custom roles, whose names don't say what they give. Asking whether the request covers `Maintain` would let those through. Every team waits too: its member has all the team has, whatever the permission asked for, and Bitbucket's `administrators` have the whole workspace.
 
 `JIT_APPROVERS` get an email about each pending grant through Laravel's notifications. An approver approves or denies it through `Jit::approve` and `Jit::deny`, which check a [policy](https://laravel.com/rust/docs/authorization) method of your application's:
 
@@ -412,7 +430,7 @@ Running it twice, even at once on two servers, ends nothing twice. Each connecti
 
 A grant is `applying` while the host is asked. When the host's answer is lost, the access is taken back at once and the grant is `failed`, or if that doesn't work either, the next runs try. When the server stops halfway, the grant ends when it runs out, or when you revoke it.
 
-`Jit::extend_grant(id, expires_at, actor)` moves an active grant's expiry, within `JIT_MAX_DURATION` of now. A grant that needed approval can't be extended, pending or approved, as that would skip the approval: request a new grant. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is. It puts back what the subject had before. `Jit::revoke_and_remove(id, actor)`, or `jit:revoke 12 --remove`, takes their direct access to the target away instead, even what they had before the grant. What their other active grants there give stays, and ending those puts nothing back either. None of the three asks a policy, so authorize whoever calls them in your application.
+`Jit::extend_grant(id, expires_at, actor)` moves an active grant's expiry, within `JIT_MAX_DURATION` of now. A grant that needed approval can't be extended, pending or approved, as that would skip the approval: request a new grant. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is. It puts back what the subject had before. `Jit::revoke_and_remove(id, actor)`, or `jit:revoke 12 --remove`, takes their direct access to the target away instead, even what they had before the grant. What their other active grants there give stays, and ending those puts nothing back either. If the host refuses either one, the grant runs out there and then, so the scheduler keeps trying. A grant that had ended already, as when it ran out a moment before, put back what they had, and `grant.remove_prior` is `false`: remove that with the provider's `revoke_repo`. None of the three asks a policy, so authorize whoever calls them in your application.
 
 ### Dry runs
 
@@ -542,7 +560,7 @@ async fn a_tenants_grant_goes_to_their_gitlab(app: Application) {
 }
 ```
 
-`fake.calls()` lists every `Call`, and `fake.assert_nothing_sent()` asserts there were none. The fake supports what the real provider does, so an unsupported operation still fails. `fake` panics when `APP_ENV` is `production`, where grants would be recorded and never made.
+`fake.calls()` lists every `Call`, and `fake.assert_nothing_sent()` asserts there were none. The fake supports what the real provider does, so an unsupported operation still fails. `fake` panics when `APP_ENV` starts with `prod`, in any case, as grants there would be recorded and never made.
 
 To check the requests themselves, use `client::fake()`. Every built-in provider sends its requests through Laravel's HTTP client, so it answers them, and nothing reaches GitHub:
 

@@ -286,3 +286,64 @@ async fn servers_that_find_a_host_down_at_once_count_one_refusal() {
         .await;
     assert_eq!((grant.status, grant.attempts), (Status::Active, 1));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_while_others_expire_it_is_done_or_says_it_isnt() {
+    for _ in 0..3 {
+        let cluster = cluster(6).await;
+        cluster.host.give(API, OCTOCAT, "read");
+        cluster.on(0, async |jit| grant(&jit).await).await;
+        cluster.travel(2);
+
+        cluster
+            .race(|i, jit| {
+                Box::pin(async move {
+                    if i % 2 == 0 {
+                        jit.expire().await.unwrap();
+                    } else {
+                        jit.revoke_and_remove(1, "lead").await.unwrap();
+                    }
+                })
+            })
+            .await;
+
+        // Whoever came first ended it, and the grant says which.
+        let grant = cluster
+            .on(0, async |jit| jit.find(1).await.unwrap().unwrap())
+            .await;
+        let left = if grant.remove_prior {
+            (Status::Revoked, None)
+        } else {
+            (Status::Expired, Some("read".to_owned()))
+        };
+        assert_eq!((grant.status, cluster.host.access(API, OCTOCAT)), left);
+        assert_eq!(grant.prior, left.1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_one_grant_while_others_come_and_go_leaves_nothing_behind() {
+    for _ in 0..3 {
+        let cluster = cluster(6).await;
+        cluster.host.give(API, OCTOCAT, "read");
+        cluster.on(0, async |jit| grant(&jit).await).await;
+
+        cluster
+            .race(|i, jit| {
+                Box::pin(async move {
+                    if i == 0 {
+                        jit.revoke_and_remove(1, "lead").await.unwrap();
+                        return;
+                    }
+                    let level = [Permission::Maintain, Permission::Admin][i % 2].clone();
+                    let grant = jit.grant(request().permission(level)).await.unwrap();
+                    jit.revoke(grant.id, "lead").await.unwrap();
+                })
+            })
+            .await;
+
+        // Read what they had before is gone for every grant, whichever ended last, and no level a
+        // grant gave is left.
+        assert_eq!(cluster.host.access(API, OCTOCAT), None);
+    }
+}

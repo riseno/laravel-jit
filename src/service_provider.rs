@@ -122,13 +122,18 @@ impl JitServiceProvider {
         self
     }
 
-    /// Decide per grant whether it waits for approval, in place of `JIT_REQUIRE_APPROVAL`:
+    /// Decide per grant whether it waits for approval, in place of `JIT_REQUIRE_APPROVAL`. A
+    /// team's member has all the team does, whatever the request's permission, and a custom role's
+    /// name doesn't say what it gives, so this has both wait:
     ///
     /// ```no_run
-    /// use laravel_jit::{JitServiceProvider, Permission};
+    /// use laravel_jit::{JitServiceProvider, Permission, Target};
     ///
-    /// let provider = JitServiceProvider::new()
-    ///     .approval_when(|request| request.permission.covers(&Permission::Maintain));
+    /// let provider = JitServiceProvider::new().approval_when(|request| {
+    ///     request.forever
+    ///         || matches!(request.target, Some(Target::Team(_)))
+    ///         || !Permission::Write.covers(&request.permission)
+    /// });
     /// ```
     #[cfg(feature = "database")]
     #[must_use]

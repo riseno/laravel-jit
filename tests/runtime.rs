@@ -87,7 +87,7 @@ async fn each_installation_has_its_own_token_issued_once(app: Application) {
             "api.github.com/app/installations/2/access_tokens",
             token("ghs_two"),
         )
-        .with("api.github.com/orgs/acme/members/*", status(204));
+        .with("api.github.com/orgs/acme/memberships/*", status(204));
     let jit = app.resolve::<Jit>().await;
 
     for installation in [1, 2, 1] {
@@ -101,7 +101,7 @@ async fn each_installation_has_its_own_token_issued_once(app: Application) {
     let bearers: Vec<_> = http
         .sent()
         .into_iter()
-        .filter(|request| request.url().ends_with("/members/octocat"))
+        .filter(|request| request.url().ends_with("/memberships/octocat"))
         .map(|request| request.header("authorization").unwrap().to_owned())
         .collect();
     assert_eq!(

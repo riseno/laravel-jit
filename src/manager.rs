@@ -134,12 +134,13 @@ impl Jit {
     ///
     /// # Panics
     ///
-    /// Panics when `APP_ENV` is `production`, where every grant would look given, and ended,
-    /// without the host being asked.
+    /// Panics when `APP_ENV` starts with `prod`, in any case, as in `production`, where every
+    /// grant would look given, and ended, without the host being asked.
     pub fn fake(&self) -> JitFake {
+        let env = &laravel::config().app.env;
         assert!(
-            !laravel::config().app.env.is_production(),
-            "Jit::fake() is for tests, and APP_ENV is production"
+            !env.as_str().to_lowercase().starts_with("prod"),
+            "Jit::fake() is for tests, and APP_ENV is {env}"
         );
         self.fake
             .write()

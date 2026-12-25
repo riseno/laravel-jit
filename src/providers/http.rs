@@ -202,15 +202,19 @@ fn next_in(header: &str) -> Option<String> {
     })
 }
 
-/// The page a list's cursor names: its number, so a cursor can't send the token elsewhere.
+/// The page a list's cursor names: its number, so a cursor can't send the token elsewhere. A host
+/// that always has another page can't hold up whoever reads every one.
 pub(crate) fn page(cursor: Option<&str>) -> Result<u32> {
-    cursor.map_or(Ok(1), |cursor| {
-        cursor
-            .parse()
-            .ok()
-            .filter(|page| *page > 0)
-            .ok_or_else(|| Error::Invalid(format!("`{cursor}` isn't a cursor a list gave")))
-    })
+    let Some(cursor) = cursor else { return Ok(1) };
+    match cursor.parse() {
+        Ok(page) if page as usize > MAX_PAGES => Err(Error::Invalid(format!(
+            "a list is read up to page {MAX_PAGES}, and this one has no end in sight"
+        ))),
+        Ok(page) if page > 0 => Ok(page),
+        _ => Err(Error::Invalid(format!(
+            "`{cursor}` isn't a cursor a list gave"
+        ))),
+    }
 }
 
 /// A page of `items`, with the next one's cursor when there's more.
@@ -224,15 +228,18 @@ pub(crate) fn paged<T>(items: Vec<T>, page: u32, more: bool) -> Page<T> {
     }
 }
 
-/// An email address that can go into a search: nothing that could change what's searched for.
+/// One email address that can go into a search or an invitation: nothing that could change what's
+/// searched for, and no list, as GitLab invites everyone on one.
 pub(crate) fn email(email: &str) -> Result<&str> {
     let plain = email.len() <= 254
-        && email
-            .split_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
-        && !email
-            .chars()
-            .any(|char| char.is_whitespace() || char.is_control() || matches!(char, '"' | '\\'));
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+        && !email.chars().any(|char| {
+            char.is_whitespace()
+                || char.is_control()
+                || matches!(char, '"' | '\\' | ',' | ';' | '<' | '>')
+        });
     if plain {
         Ok(email)
     } else {
@@ -395,7 +402,8 @@ fn reset_at(response: &client::Response) -> Option<Timestamp> {
 }
 
 /// What the provider said went wrong: GitHub's and GitLab's `message`, GitLab's `error`, or
-/// Bitbucket's `error.message`, else the start of the body.
+/// Bitbucket's `error.message`, else the start of a body that isn't JSON. JSON without any of them
+/// isn't quoted, as it may be what was asked for, such as a new token.
 fn message(response: &client::Response) -> String {
     let text = response.text();
     let Ok(body) = serde_json::from_str::<Value>(&text) else {
@@ -409,7 +417,7 @@ fn message(response: &client::Response) -> String {
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_owned)
         });
-    let mut message = found.unwrap_or_else(|| body.to_string());
+    let mut message = found.unwrap_or_else(|| "it didn't say why".to_owned());
     if let Some(errors) = body["errors"].as_array() {
         // GitHub's details, such as "Invitee is already a part of this organization"...
         for error in errors {
