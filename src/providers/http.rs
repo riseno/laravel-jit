@@ -48,6 +48,16 @@ impl Answer {
 /// redirect too: following one would take the request wherever the host says, and turn a removal
 /// into a `GET`.
 pub(crate) async fn send(provider: &str, request: PendingRequest) -> Result<Answer> {
+    send_retrying(provider, request, 3).await
+}
+
+#[cfg(feature = "gitlab")]
+/// [`send`] without any retry, for a change that would undo itself the second time.
+pub(crate) async fn send_once(provider: &str, request: PendingRequest) -> Result<Answer> {
+    send_retrying(provider, request, 1).await
+}
+
+async fn send_retrying(provider: &str, request: PendingRequest, tries: u32) -> Result<Answer> {
     let idempotent = !matches!(*request.method(), Method::POST | Method::PATCH);
     let secret = request
         .header_value("authorization")
@@ -57,7 +67,7 @@ pub(crate) async fn send(provider: &str, request: PendingRequest) -> Result<Answ
     // ponytail: a transport per request, so no connection is reused; share one if grants are many.
     let response = request
         .configure_transport(|transport| transport.redirect(Policy::none()))
-        .retry(3, Backoff::exponential(500.milliseconds()))
+        .retry(tries, Backoff::exponential(500.milliseconds()))
         .retry_when(move |error, _attempt| retryable(error, idempotent))
         .total_timeout(1.minute())
         .stream()

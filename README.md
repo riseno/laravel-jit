@@ -25,6 +25,7 @@ gitlab.effective_access("acme", "api", "octocat").await?;
 let page = github.repositories("acme", None).await?;        // then page.next
 let user = gitlab.find_user("acme", "taylor@example.com").await?;
 let health = github.health("acme").await?;                  // health.problems
+let roles = github.custom_roles("acme").await?;             // grant one with role.permission
 
 // Time-limited access, ended by the scheduler
 let grant = jit.grant(GrantRequest::new("github", "acme").repo("api").user("octocat")
@@ -201,6 +202,30 @@ bitbucket.add_team_member("acme", "developers", "557058:abc", TeamRole::Member).
 bitbucket.remove_team_member("acme", "developers", "557058:abc").await?;
 ```
 
+Invitations to one repository, the ones that failed, custom roles and token rotation:
+
+```rust
+// GitLab invites to a project by email too, and can end a membership on a date.
+gitlab.invite_to_repo("acme", "api", &Invitee::Email("taylor@example.com".into()), &Permission::Write, None).await?;
+gitlab.invite_until("acme", &Invitee::Email("jess@example.com".into()), &Permission::Read, date(2027, 1, 31)).await?;
+gitlab.repo_invitations("acme", "api").await?;                               // GitHub too
+gitlab.cancel_repo_invitation("acme", "api", "taylor@example.com").await?;   // GitHub takes the invitation's ID
+
+// GitHub: invitations that bounced or ran out, with `failed_reason`.
+github.failed_invitations("acme").await?;
+
+// A custom role is a permission like any other, in `grant_repo` and `Jit::grant`.
+for role in gitlab.custom_roles("acme").await? {
+    println!("{}: {}", role.name, role.permission);   // Reviewer: developer:7
+}
+gitlab.role_permissions("acme").await?;              // what a custom role can hold
+
+// GitLab: the old token stops working at once, so store the new one first.
+let rotated = gitlab.rotate_token(None, Some(date(2027, 6, 30))).await?;
+store(&rotated.token).await?;
+jit.forget(GitLabConfig::token(old_token));
+```
+
 Which host can do what, and who each finds by email, is in [docs/api.md](docs/api.md#capabilities). `Jit::fake` answers all of these.
 
 ## Without grants
@@ -244,7 +269,7 @@ pub async fn hotfix(jit: Inject<Jit>) -> laravel::Result<Grant> {
 }
 ```
 
-The permission is a shared one, or the host's own name for one of its levels. A native name for a shared level, such as GitLab's `owner` or `50`, is kept as the shared one, here `Admin`, so approval rules see what it gives.
+The permission is a shared one, or the host's own name for one of its levels or custom roles, such as `deployer` on GitHub and `developer:7` on GitLab, the base role and the role's ID. A custom role isn't ranked: only the same role, or on GitLab an owner, counts as having it, so granting one to someone with more lowers them until it ends. A native name for a shared level, such as GitLab's `owner` or `50`, is kept as the shared one, here `Admin`, so approval rules see what it gives.
 
 Use `.team("oncall")` instead of `.repo(..)` for team membership, `.subject(Subject::Team(..))` to give a team access to a repository, and `.expires_at(timestamp)` for a fixed expiry. Without `expires_at` or `expires_in`, a grant lasts `JIT_DEFAULT_DURATION`. It must end within `JIT_MAX_DURATION`, and needs a reason and a requester. On a Bitbucket group, only a `Member` grant works.
 
@@ -576,7 +601,7 @@ cargo run --example jit-demo -- jit:capabilities
 ## What isn't supported yet
 
 - Bitbucket Cloud invitations, removing workspace members, and creating, changing or deleting groups: API 2.0 has none of these. Groups' members are changed through API 1.0.
-- Listing GitHub's failed organization invitations, and its custom repository roles or fine-grained permissions.
+- Creating or changing custom roles, and rotating GitHub or Bitbucket tokens, which have no API for it.
 - Bitbucket Data Center and Server, and GitHub's GraphQL API.
 - Grants of organization membership or organization roles. Invitations aren't time-limited.
 - Approval endpoints: approving and denying are methods your application's routes call, with its own users and policy.

@@ -544,7 +544,10 @@ async fn github_supports_all_but_what_it_lacks(_app: Application) {
             Operation::AllRepositories,
             Operation::AllGroups,
             Operation::AddMember,
-            Operation::GrantRepoUntil
+            Operation::GrantRepoUntil,
+            Operation::InviteUntil,
+            Operation::InviteToRepo,
+            Operation::RotateToken
         ]
     );
 }

@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 
 use crate::http::{self, Tokens};
 use crate::{
-    Error, Health, Invitation, InvitationStatus, Invitee, Member, Named, Operation, Page,
-    Permission, Provider, Receipt, RepoAccess, Repository, Result, Subject, Team, TeamRole,
-    TeamSpec,
+    CustomRole, Error, Health, Invitation, InvitationStatus, Invitee, Member, Named, Operation,
+    Page, Permission, Provider, Receipt, RepoAccess, Repository, Result, RolePermission, Subject,
+    Team, TeamRole, TeamSpec,
 };
 
 const NAME: &str = "github";
@@ -139,6 +139,11 @@ impl GitHub {
         Operation::Repositories,
         Operation::InviteToTeams,
         Operation::RepoInvitation,
+        Operation::FailedInvitations,
+        Operation::RepoInvitations,
+        Operation::CancelRepoInvitation,
+        Operation::CustomRoles,
+        Operation::RolePermissions,
     ];
 
     /// Why the configured credentials can't be used, when they can't.
@@ -357,13 +362,14 @@ impl GitHub {
                 id: None,
                 invitee: invitee.to_string(),
                 role: Some(role.to_owned()),
+                failed_reason: None,
                 request_id: None,
             }),
             Err(error) => Err(error),
         }
     }
 
-    async fn repo_invitations(&self, org: &str, repo: &str) -> Result<Vec<Value>> {
+    async fn pending_repo_invitations(&self, org: &str, repo: &str) -> Result<Vec<Value>> {
         self.list(
             org,
             "/repos/{owner}/{repo}/invitations",
@@ -557,6 +563,7 @@ fn invitation(value: &Value, request_id: Option<String>) -> Invitation {
             .unwrap_or_default()
             .to_owned(),
         role: value["role"].as_str().map(str::to_owned),
+        failed_reason: http::optional(&value["failed_reason"]),
         request_id,
     }
 }
@@ -657,7 +664,7 @@ impl Provider for GitHub {
         user: &str,
     ) -> Result<InvitationStatus> {
         // Listed first, so one accepted meanwhile shows as access below...
-        let invitations = self.repo_invitations(org, repo).await?;
+        let invitations = self.pending_repo_invitations(org, repo).await?;
         if let Some(pending) = invitations
             .iter()
             .find(|pending| http::text(&pending["id"]) == invitation)
@@ -674,6 +681,93 @@ impl Provider for GitHub {
         } else {
             InvitationStatus::Cancelled
         })
+    }
+
+    async fn failed_invitations(&self, org: &str) -> Result<Vec<Invitation>> {
+        let failed: Vec<Value> = self
+            .list(org, "/orgs/{org}/failed_invitations", &[("org", org)], &[])
+            .await?;
+        Ok(failed.iter().map(|value| invitation(value, None)).collect())
+    }
+
+    async fn repo_invitations(&self, org: &str, repo: &str) -> Result<Vec<Invitation>> {
+        Ok(self
+            .pending_repo_invitations(org, repo)
+            .await?
+            .iter()
+            .map(|pending| Invitation {
+                id: Some(http::text(&pending["id"])),
+                invitee: http::text(&pending["invitee"]["login"]),
+                role: http::optional(&pending["permissions"]),
+                failed_reason: (pending["expired"] == true).then(|| "expired".to_owned()),
+                request_id: None,
+            })
+            .collect())
+    }
+
+    async fn cancel_repo_invitation(
+        &self,
+        org: &str,
+        repo: &str,
+        invitation: &str,
+    ) -> Result<Receipt> {
+        let request = self
+            .api(
+                org,
+                Method::DELETE,
+                "/repos/{owner}/{repo}/invitations/{invitation}",
+                &[("owner", org), ("repo", repo), ("invitation", invitation)],
+            )
+            .await?;
+        http::gone(http::send(NAME, request).await, async {
+            let pending = self.pending_repo_invitations(org, repo).await?;
+            Ok(pending
+                .iter()
+                .any(|pending| http::text(&pending["id"]) == invitation))
+        })
+        .await
+    }
+
+    /// GitHub Enterprise Cloud's custom repository roles. Granting one is granting its name.
+    async fn custom_roles(&self, org: &str) -> Result<Vec<CustomRole>> {
+        let found = self
+            .get(org, "/orgs/{org}/custom-repository-roles", &[("org", org)])
+            .await?;
+        Ok(found["custom_roles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|role| CustomRole {
+                id: http::text(&role["id"]),
+                name: http::text(&role["name"]),
+                description: http::optional(&role["description"]),
+                base: Self::from_native(&http::text(&role["base_role"])),
+                permissions: role["permissions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(http::text)
+                    .collect(),
+                permission: Permission::Native(http::text(&role["name"])),
+            })
+            .collect())
+    }
+
+    async fn role_permissions(&self, org: &str) -> Result<Vec<RolePermission>> {
+        let mut permissions = Vec::new();
+        for (path, organization) in [
+            ("/orgs/{org}/repository-fine-grained-permissions", false),
+            ("/orgs/{org}/organization-fine-grained-permissions", true),
+        ] {
+            let request = self.api(org, Method::GET, path, &[("org", org)]).await?;
+            let found: Vec<Value> = http::json(NAME, request).await?;
+            permissions.extend(found.iter().map(|permission| RolePermission {
+                name: http::text(&permission["name"]),
+                description: http::optional(&permission["description"]),
+                organization,
+            }));
+        }
+        Ok(permissions)
     }
 
     async fn repositories(&self, org: &str, cursor: Option<&str>) -> Result<Page<Repository>> {
@@ -1021,7 +1115,7 @@ impl Provider for GitHub {
             }
             Subject::User(user) => user,
         };
-        let invitations = self.repo_invitations(org, repo).await?;
+        let invitations = self.pending_repo_invitations(org, repo).await?;
         for invitation in invitations.iter().filter(|invitation| {
             invitation["invitee"]["login"]
                 .as_str()

@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use laravel::time::civil::Date;
 
 use crate::{
-    Health, Invitation, InvitationStatus, Invitee, Member, Operation, Page, Permission, Project,
-    Provider, Receipt, RepoAccess, Repository, Result, Subject, Team, TeamRole, TeamSpec,
+    CustomRole, Health, Invitation, InvitationStatus, Invitee, Member, Operation, Page, Permission,
+    Project, Provider, Receipt, RepoAccess, Repository, Result, RolePermission, RotatedToken,
+    Subject, Team, TeamRole, TeamSpec,
 };
 
 /// A provider call the fake answered.
@@ -66,13 +67,15 @@ struct State {
     /// By provider and organization.
     teams: HashMap<(String, String), Vec<Team>>,
     invitations: HashMap<(String, String), Vec<Invitation>>,
+    repo_invitations: HashMap<Key, Vec<Invitation>>,
 }
 
 /// Git hosts in memory, which answer in place of the real ones and record each call. They support
 /// what the real providers do, so an unsupported operation still fails. Grants, teams and
 /// invitations are remembered. An organization has no members of its own, and lists of
 /// repositories, projects and groups are empty. Every email address is a user's, whose username
-/// is the address, the credentials are healthy, and a repository invitation is accepted when the
+/// is the address, no invitation has failed, there are no custom roles, a rotated token is
+/// `fake-token`, the credentials are healthy, and a repository invitation is accepted when the
 /// user has access, and cancelled when not.
 ///
 /// ```no_run
@@ -137,6 +140,16 @@ impl JitFake {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn invitation(invitee: &Invitee, role: &Permission) -> Invitation {
+    Invitation {
+        id: Some(invitee.to_string()),
+        invitee: invitee.to_string(),
+        role: Some(role.to_string()),
+        failed_reason: None,
+        request_id: None,
     }
 }
 
@@ -207,12 +220,7 @@ impl Fake {
     ) -> Result<Invitation> {
         let org = call.org.clone();
         let mut state = self.record(call.subject(invitee).permission(role.clone()))?;
-        let invitation = Invitation {
-            id: Some(invitee.to_string()),
-            invitee: invitee.to_string(),
-            role: Some(role.to_string()),
-            request_id: None,
-        };
+        let invitation = invitation(invitee, role);
         state
             .invitations
             .entry(self.org(&org))
@@ -257,6 +265,91 @@ impl Provider for Fake {
     ) -> Result<Invitation> {
         let call = self.call(Operation::InviteToTeams, org);
         self.send_invitation(call.target(&teams.join(",")), invitee, role)
+    }
+
+    async fn invite_until(
+        &self,
+        org: &str,
+        invitee: &Invitee,
+        role: &Permission,
+        expires_on: Date,
+    ) -> Result<Invitation> {
+        let mut call = self.call(Operation::InviteUntil, org);
+        call.expires_on = Some(expires_on);
+        self.send_invitation(call, invitee, role)
+    }
+
+    async fn invite_to_repo(
+        &self,
+        org: &str,
+        repo: &str,
+        invitee: &Invitee,
+        permission: &Permission,
+        expires_on: Option<Date>,
+    ) -> Result<Invitation> {
+        let mut call = self.call(Operation::InviteToRepo, org).target(repo);
+        call.expires_on = expires_on;
+        let mut state = self.record(call.subject(invitee).permission(permission.clone()))?;
+        let invitation = invitation(invitee, permission);
+        state
+            .repo_invitations
+            .entry(self.key(org, repo))
+            .or_default()
+            .push(invitation.clone());
+        Ok(invitation)
+    }
+
+    async fn repo_invitations(&self, org: &str, repo: &str) -> Result<Vec<Invitation>> {
+        let call = self.call(Operation::RepoInvitations, org).target(repo);
+        let state = self.record(call)?;
+        Ok(state
+            .repo_invitations
+            .get(&self.key(org, repo))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn cancel_repo_invitation(
+        &self,
+        org: &str,
+        repo: &str,
+        invitation: &str,
+    ) -> Result<Receipt> {
+        let call = self.call(Operation::CancelRepoInvitation, org).target(repo);
+        let mut state = self.record(call.subject(invitation))?;
+        if let Some(invitations) = state.repo_invitations.get_mut(&self.key(org, repo)) {
+            invitations.retain(|known| known.id.as_deref() != Some(invitation));
+        }
+        Ok(Receipt::default())
+    }
+
+    async fn failed_invitations(&self, org: &str) -> Result<Vec<Invitation>> {
+        drop(self.record(self.call(Operation::FailedInvitations, org))?);
+        Ok(Vec::new())
+    }
+
+    async fn custom_roles(&self, org: &str) -> Result<Vec<CustomRole>> {
+        drop(self.record(self.call(Operation::CustomRoles, org))?);
+        Ok(Vec::new())
+    }
+
+    async fn role_permissions(&self, org: &str) -> Result<Vec<RolePermission>> {
+        drop(self.record(self.call(Operation::RolePermissions, org))?);
+        Ok(Vec::new())
+    }
+
+    async fn rotate_token(
+        &self,
+        org: Option<&str>,
+        expires_on: Option<Date>,
+    ) -> Result<RotatedToken> {
+        let mut call = self.call(Operation::RotateToken, org.unwrap_or_default());
+        call.expires_on = expires_on;
+        drop(self.record(call)?);
+        Ok(RotatedToken {
+            token: "fake-token".to_owned(),
+            expires_on,
+        })
     }
 
     async fn remove_member(&self, org: &str, user: &str) -> Result<Receipt> {

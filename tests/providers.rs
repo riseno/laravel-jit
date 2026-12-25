@@ -211,6 +211,21 @@ async fn exercise(provider: &dyn Provider) -> Vec<String> {
                 .await,
         ),
         outcome(provider.team_members("acme", "developers").await),
+        outcome(provider.failed_invitations("acme").await),
+        outcome(
+            provider
+                .invite_to_repo("acme", "api", &invitee, &Permission::Read, None)
+                .await,
+        ),
+        outcome(provider.repo_invitations("acme", "api").await),
+        outcome(
+            provider
+                .cancel_repo_invitation("acme", "api", "taylor@example.com")
+                .await,
+        ),
+        outcome(provider.custom_roles("acme").await),
+        outcome(provider.role_permissions("acme").await),
+        outcome(provider.rotate_token(None, None).await),
     ]
 }
 

@@ -495,7 +495,8 @@ async fn gitlab_supports_all_but_what_it_lacks(_app: Application) {
         [
             Operation::Projects,
             Operation::InviteToTeams,
-            Operation::RepoInvitation
+            Operation::RepoInvitation,
+            Operation::FailedInvitations
         ]
     );
 }

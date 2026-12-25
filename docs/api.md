@@ -58,6 +58,8 @@ A classic token needs the `admin:org` and `repo` scopes. Inviting people and rem
 
 For `health`, a GitHub App's installation is read: it has to be on the organization, not suspended, with `members: write` and `administration: write`. A classic token's scopes must include `admin:org` and `repo`. A fine-grained token doesn't say what it holds, so only whether it reads the organization is checked. `find_user` finds only addresses people made public on their GitHub profile; GitHub has no other lookup.
 
+`custom_roles` and `role_permissions` are GitHub Enterprise Cloud's: another plan answers `404` or `422`, which is the error you get. They need Organization **Custom repository roles: Read**, or the `admin:org` scope. `failed_invitations` needs what invitations do.
+
 Only a member of the organization can be added to a team: `add_team_member` refuses anyone else, as GitHub would invite them to the whole organization. A user outside the organization gets an invitation to the repository rather than access, which they have once they accept it. Removing a user also withdraws the repository invitations they haven't accepted. GitHub deletes a removed collaborator's private forks of the repository, so revoking access does too.
 
 ### GitLab
@@ -74,6 +76,10 @@ The token needs the `api` scope. A group access token with the Owner role covers
 For `health`, the token needs the `api` scope and to be active, and `expires_on` is when it stops. `find_user` finds public addresses, and with an administrator's token on a self-managed GitLab private ones too. `repositories` lists a group's projects and its subgroups', `all_repositories` every project the token's user is a member of, and `all_groups` every group it sees.
 
 `add_member` gives a group or subgroup membership any level, and `grant_repo_until` a project one. GitLab removes each on its date. Without a date, a membership that has one keeps it, and a project shared with a group again keeps the share's.
+
+A custom role (Ultimate) is written `developer:7`: its base role and the member role's ID, as `custom_roles` answers it. It's read back the same way, so a grant puts it back when it ends. It goes to users, by `grant_repo`, `add_member` and invitations, not to a group a project is shared with. A team grant refuses a member who has one, as a team role couldn't put it back. An approval rule that lets `Write` and below through holds custom roles back, as `Write` covers none. `custom_roles` reads the group's on gitlab.com, which takes its Owner, and a self-managed instance's own, which takes an administrator. `role_permissions` comes from GraphQL.
+
+`rotate_token(None, expires_on)` rotates a personal access token, and `rotate_token(Some(group), ..)` a group access token; a project access token isn't covered. The token needs the `api` or `self_rotate` scope. The request is sent once, never retried, as GitLab revokes every token of the family when a revoked one is rotated again. If the answer is lost, the new token is too: make another on GitLab. The registered provider and `Jit::build`'s keep the old token, so store the new one, then build with it and `forget` the old.
 
 An email address gets an invitation, which `cancel_invitation` withdraws by the address. A user GitLab knows joins at once. A team that a project is shared with is a group's full path, such as `acme/backend`, as a bare `backend` is someone else's top-level group, and sharing a project with a group again changes its level. Deleting a subgroup schedules it for deletion after GitLab's retention period.
 
@@ -149,6 +155,15 @@ What each built-in provider supports, as `Provider::capabilities()` and `jit:cap
 | `invite_to_teams` | `POST /orgs/{org}/invitations` with `team_ids` | Unsupported: `invite` to the subgroup | Unsupported |
 | `repo_invitation` | `GET /repos/{org}/{repo}/invitations`, then the direct collaborators | Unsupported | Unsupported |
 
+| `failed_invitations` | `GET /orgs/{org}/failed_invitations` | Unsupported | Unsupported |
+| `invite_until` | Unsupported | `POST /groups/:id/invitations` with `expires_at` | Unsupported |
+| `invite_to_repo` | Unsupported: `grant_repo` invites an outsider, by login | `POST /projects/:id/invitations` | Unsupported |
+| `repo_invitations` | `GET /repos/{org}/{repo}/invitations` | `GET /projects/:id/invitations` | Unsupported |
+| `cancel_repo_invitation` (by) | `DELETE …/invitations/{id}` (ID) | `DELETE /projects/:id/invitations/:email` (address) | Unsupported |
+| `custom_roles` | `GET /orgs/{org}/custom-repository-roles` | `GET /groups/:id/member_roles`, or `/member_roles` | Unsupported |
+| `role_permissions` | `GET /orgs/{org}/repository-fine-grained-permissions` and `organization-fine-grained-permissions` | GraphQL `memberRolePermissions` | Unsupported |
+| `rotate_token` | Unsupported | `POST /personal_access_tokens/self/rotate`, or a group's `access_tokens/self/rotate` | Unsupported |
+
 `repositories`, `projects`, `all_repositories` and `all_groups` answer a `Page` of up to 100: pass its `next` as the cursor. `repo_invitation` answers `Pending`, `Expired`, `Accepted` or `Cancelled`, the last for one withdrawn or declined.
 
 ## Permissions
@@ -162,7 +177,7 @@ What each built-in provider supports, as `Provider::capabilities()` and `jit:cap
 | `Write` | `push` | Developer (30) | `write` |
 | `Maintain` | `maintain` | Maintainer (40) | `write` |
 | `Admin` | `admin` | Owner (50) | `admin` |
-| Native | `moderate`, or a custom repository role's name | `minimal_access` (5), `guest` (10), `planner` (15), `security_manager` (25), or a number | `create-repo` on a project |
+| Native | `moderate`, or a custom repository role's name | `minimal_access` (5), `guest` (10), `planner` (15), `security_manager` (25), a number, or a custom role as `developer:7` | `create-repo` on a project |
 
 Reading levels back gives the shared permission they map from, so GitLab's Reporter reads as `Read`, and Bitbucket's `write` as `Write`. GitHub's `read` and `write` read as `Read` and `Write`. GitLab ranks its native levels, so a Security Manager already has `Read`, and GitHub ranks its built-in `moderate` role between `Triage` and `Write`, so a writer can moderate already, and a grant of `moderate` to someone with `triage` puts `triage` back when it ends.
 
@@ -239,7 +254,7 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 | `assert_sent(\|call\| ..)` | Panics unless a call matches |
 | `assert_nothing_sent()` | Panics if any was made |
 
-It remembers repository access, team members, teams and invitations. `members` lists nobody, and lists of repositories, projects and groups are empty. `find_user` finds a user whose username is the address, `health` is healthy, and `repo_invitation` is `Accepted` when the user has access, `Cancelled` when not.
+It remembers repository access, team members, teams and invitations. `members` lists nobody, and lists of repositories, projects and groups are empty. `find_user` finds a user whose username is the address, no invitation has failed, there are no custom roles, `rotate_token` answers `fake-token`, `health` is healthy, and `repo_invitation` is `Accepted` when the user has access, `Cancelled` when not.
 
 ## Live tests
 

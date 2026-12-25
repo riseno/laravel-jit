@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 
 use crate::http;
 use crate::{
-    Error, Health, Invitation, Invitee, Member, Named, Operation, Page, Permission, Provider,
-    Receipt, RepoAccess, Repository, Result, Subject, Team, TeamRole, TeamSpec,
+    CustomRole, Error, Health, Invitation, Invitee, Member, Named, Operation, Page, Permission,
+    Provider, Receipt, RepoAccess, Repository, Result, RolePermission, RotatedToken, Subject, Team,
+    TeamRole, TeamSpec,
 };
 
 const NAME: &str = "gitlab";
@@ -105,6 +106,13 @@ impl GitLab {
         Operation::AllGroups,
         Operation::AddMember,
         Operation::GrantRepoUntil,
+        Operation::InviteUntil,
+        Operation::InviteToRepo,
+        Operation::RepoInvitations,
+        Operation::CancelRepoInvitation,
+        Operation::CustomRoles,
+        Operation::RolePermissions,
+        Operation::RotateToken,
     ];
 
     /// Why the configured credentials can't be used, when they can't.
@@ -134,19 +142,39 @@ impl GitLab {
             Permission::Write => 30,
             Permission::Maintain => 40,
             Permission::Admin => 50,
-            Permission::Native(name) => LEVELS
-                .iter()
-                .chain(&[("owner", 50)])
-                .find(|(role, _)| role == name)
-                .map(|(_, level)| *level)
-                .or_else(|| {
-                    // GitLab has no level between Maintainer and Owner, or above it...
-                    name.parse()
-                        .ok()
-                        .filter(|level| matches!(level, 0..=40 | 50))
-                })
+            Permission::Native(name) => Self::custom(permission)
+                .map(|(level, _)| level)
+                .or_else(|| level_of(name))
                 .ok_or_else(|| Error::Invalid(format!("GitLab has no role `{name}`")))?,
         })
+    }
+
+    /// The base level and member role ID of a custom role, written `developer:7`.
+    fn custom(permission: &Permission) -> Option<(u16, u64)> {
+        let Permission::Native(name) = permission else {
+            return None;
+        };
+        let (base, id) = name.split_once(':')?;
+        Some((level_of(base)?, id.parse().ok()?))
+    }
+
+    /// The permission that is the custom role `id` on the role of this level.
+    fn custom_role(level: u16, id: u64) -> Permission {
+        let base = LEVELS
+            .iter()
+            .find(|(_, known)| *known == level)
+            .map_or_else(|| level.to_string(), |(role, _)| (*role).to_owned());
+        Permission::Native(format!("{base}:{id}"))
+    }
+
+    /// The permission a member, or their effective access, has: their custom role when they have
+    /// one.
+    fn held_by(member: &Value) -> Permission {
+        let level = level(&member["access_level"]);
+        match member["member_role"]["id"].as_u64() {
+            Some(id) => Self::custom_role(level, id),
+            None => Self::from_native(level),
+        }
     }
 
     /// The permission for an access level: the shared one it maps from, or the role's name.
@@ -247,7 +275,7 @@ impl GitLab {
         members: &str,
         id: &str,
         user: &str,
-        level: u16,
+        role: &Permission,
         expires_on: Option<Date>,
     ) -> Result<Receipt> {
         let user = self.user_id(user).await?;
@@ -257,7 +285,7 @@ impl GitLab {
                 &format!("/{members}/{{id}}/members"),
                 &[("id", id)],
             )?
-            .json(membership(json!({ "user_id": user }), level, expires_on));
+            .json(membership(json!({ "user_id": user }), role, expires_on)?);
         let response = match http::send(NAME, added).await {
             Err(error) if error.is_status(409) => {
                 let changed = self
@@ -266,7 +294,7 @@ impl GitLab {
                         &format!("/{members}/{{id}}/members/{{user}}"),
                         &[("id", id), ("user", &user.to_string())],
                     )?
-                    .json(membership(json!({}), level, expires_on));
+                    .json(membership(json!({}), role, expires_on)?);
                 http::send(NAME, changed).await?
             }
             response => response?,
@@ -287,8 +315,14 @@ impl GitLab {
         let group = match subject {
             Subject::User(user) => {
                 return self
-                    .upsert_member("projects", project, user, level, expires_on)
+                    .upsert_member("projects", project, user, permission, expires_on)
                     .await;
+            }
+            Subject::Team(_) if Self::custom(permission).is_some() => {
+                return Err(Error::Invalid(
+                    "a custom role is given to users, not to a group a project is shared with"
+                        .to_owned(),
+                ));
             }
             Subject::Team(group) => self.group_id(group).await?,
         };
@@ -312,6 +346,91 @@ impl GitLab {
             response => response?,
         };
         Ok(http::receipt(&response, None))
+    }
+
+    /// Invite to a group or a project, which `place` says.
+    async fn send_invitation(
+        &self,
+        place: &str,
+        id: &str,
+        invitee: &Invitee,
+        role: &Permission,
+        expires_on: Option<Date>,
+    ) -> Result<Invitation> {
+        let to = match invitee {
+            Invitee::Email(email) => json!({ "email": email }),
+            Invitee::Id(user) | Invitee::Username(user) => {
+                json!({ "user_id": self.user_id(user).await? })
+            }
+        };
+        let request = self
+            .api(
+                Method::POST,
+                &format!("/{place}/{{id}}/invitations"),
+                &[("id", id)],
+            )?
+            .json(membership(to, role, expires_on)?);
+        let response = http::send(NAME, request).await?;
+        let answer: Value = http::decode(NAME, &response)?;
+        let invited = Invitation {
+            id: match invitee {
+                Invitee::Email(email) => Some(email.clone()),
+                _ => None,
+            },
+            invitee: invitee.to_string(),
+            role: Some(self.parse_permission(&role.to_string()).to_string()),
+            failed_reason: None,
+            request_id: http::request_id(&response),
+        };
+        // GitLab answers `201` with `"status": "error"` and a message for each invitee it refused...
+        if answer["status"] != "error" {
+            return Ok(invited);
+        }
+        let message = answer["message"].to_string();
+        if message.contains("already") {
+            return Ok(Invitation {
+                id: None,
+                ..invited
+            });
+        }
+        Err(Error::Api {
+            provider: NAME.to_owned(),
+            status: response.status,
+            message,
+        })
+    }
+
+    async fn invitations(&self, place: &str, id: &str) -> Result<Vec<Invitation>> {
+        let invitations = self
+            .list(&format!("/{place}/{{id}}/invitations"), &[("id", id)])
+            .await?;
+        Ok(invitations
+            .iter()
+            .map(|invitation| Invitation {
+                id: Some(http::text(&invitation["invite_email"])),
+                invitee: http::text(&invitation["invite_email"]),
+                role: Some(Self::from_native(level(&invitation["access_level"])).to_string()),
+                failed_reason: None,
+                request_id: None,
+            })
+            .collect())
+    }
+
+    async fn withdraw_invitation(&self, place: &str, id: &str, email: &str) -> Result<Receipt> {
+        let request = self
+            .api(
+                Method::DELETE,
+                &format!("/{place}/{{id}}/invitations/{{email}}"),
+                &[("id", id), ("email", email)],
+            )?
+            .redact_url();
+        http::gone(http::send(NAME, request).await, async {
+            let pending = self.invitations(place, id).await?;
+            Ok(pending
+                .iter()
+                .any(|pending| pending.invitee.eq_ignore_ascii_case(email)))
+        })
+        .await
     }
 
     async fn remove(&self, members: &str, id: &str, user: &str) -> Result<Receipt> {
@@ -409,6 +528,21 @@ impl GitLab {
     }
 }
 
+/// The level of a role by its name, or its number.
+fn level_of(name: &str) -> Option<u16> {
+    LEVELS
+        .iter()
+        .chain(&[("owner", 50)])
+        .find(|(role, _)| *role == name)
+        .map(|(_, level)| *level)
+        .or_else(|| {
+            // GitLab has no level between Maintainer and Owner, or above it...
+            name.parse()
+                .ok()
+                .filter(|level| matches!(level, 0..=40 | 50))
+        })
+}
+
 /// A group a project is shared with.
 struct Share {
     group: i64,
@@ -417,13 +551,17 @@ struct Share {
     expires_on: Option<Date>,
 }
 
-/// A membership to add or change: its level, and when GitLab is to end it, if it is.
-fn membership(mut body: Value, level: u16, expires_on: Option<Date>) -> Value {
-    body["access_level"] = level.into();
+/// A membership to add or change: its level, its custom role, and when GitLab is to end it, if
+/// it is. GitLab removes a custom role that a change leaves out.
+fn membership(mut body: Value, role: &Permission, expires_on: Option<Date>) -> Result<Value> {
+    body["access_level"] = GitLab::to_native(role)?.into();
+    if let Some((_, id)) = GitLab::custom(role) {
+        body["member_role_id"] = id.into();
+    }
     if let Some(date) = expires_on {
         body["expires_at"] = date.to_string().into();
     }
-    body
+    Ok(body)
 }
 
 /// A project of `org`, from the listing, by its path within it.
@@ -482,13 +620,6 @@ fn member(value: &Value, role: String) -> Member {
     }
 }
 
-fn team_level(role: TeamRole) -> u16 {
-    match role {
-        TeamRole::Member => 30,
-        TeamRole::Maintainer => 40,
-    }
-}
-
 #[async_trait]
 impl Provider for GitLab {
     fn name(&self) -> &str {
@@ -500,6 +631,11 @@ impl Provider for GitLab {
     }
 
     fn covers(&self, held: &Permission, wanted: &Permission) -> bool {
+        // Only the same custom role, or an owner, has all a custom role gives...
+        if let Some(wanted) = Self::custom(wanted) {
+            return Self::custom(held) == Some(wanted)
+                || Self::to_native(held).is_ok_and(|l| l == 50);
+        }
         match (Self::to_native(held), Self::to_native(wanted)) {
             (Ok(held), Ok(wanted)) => held >= wanted,
             _ => held.covers(wanted),
@@ -508,6 +644,9 @@ impl Provider for GitLab {
 
     fn parse_permission(&self, name: &str) -> Permission {
         let native = Permission::from(name);
+        if let Some((level, id)) = Self::custom(&native) {
+            return Self::custom_role(level, id);
+        }
         Self::to_native(&native).map_or(native, Self::from_native)
     }
 
@@ -552,47 +691,133 @@ impl Provider for GitLab {
     /// An email address gets an invitation, which [`cancel_invitation`](Provider::cancel_invitation)
     /// withdraws by the address. A user GitLab knows joins at once.
     async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {
-        let level = Self::to_native(role)?;
-        let body = match invitee {
-            Invitee::Email(email) => json!({ "email": email, "access_level": level }),
-            Invitee::Id(id) => json!({ "user_id": self.user_id(id).await?, "access_level": level }),
-            Invitee::Username(user) => {
-                json!({ "user_id": self.user_id(user).await?, "access_level": level })
-            }
+        self.send_invitation("groups", org, invitee, role, None)
+            .await
+    }
+
+    async fn invite_until(
+        &self,
+        org: &str,
+        invitee: &Invitee,
+        role: &Permission,
+        expires_on: Date,
+    ) -> Result<Invitation> {
+        self.send_invitation("groups", org, invitee, role, Some(expires_on))
+            .await
+    }
+
+    /// As [`invite`](Provider::invite), to a project.
+    async fn invite_to_repo(
+        &self,
+        org: &str,
+        repo: &str,
+        invitee: &Invitee,
+        permission: &Permission,
+        expires_on: Option<Date>,
+    ) -> Result<Invitation> {
+        let project = path(org, repo);
+        self.send_invitation("projects", &project, invitee, permission, expires_on)
+            .await
+    }
+
+    async fn repo_invitations(&self, org: &str, repo: &str) -> Result<Vec<Invitation>> {
+        self.invitations("projects", &path(org, repo)).await
+    }
+
+    /// Withdraws the invitation sent to this email address. The address stays out of logs.
+    async fn cancel_repo_invitation(&self, org: &str, repo: &str, email: &str) -> Result<Receipt> {
+        self.withdraw_invitation("projects", &path(org, repo), email)
+            .await
+    }
+
+    /// The group's custom member roles on gitlab.com, and a self-managed GitLab's own, which
+    /// takes an administrator's token.
+    async fn custom_roles(&self, org: &str) -> Result<Vec<CustomRole>> {
+        let roles = if self.url == "https://gitlab.com/api/v4" {
+            self.list("/groups/{group}/member_roles", &[("group", org)])
+                .await?
+        } else {
+            self.list("/member_roles", &[]).await?
         };
-        let request = self
-            .api(
-                Method::POST,
-                "/groups/{group}/invitations",
-                &[("group", org)],
-            )?
-            .json(body);
-        let response = http::send(NAME, request).await?;
-        let answer: Value = http::decode(NAME, &response)?;
-        let invited = Invitation {
-            id: match invitee {
-                Invitee::Email(email) => Some(email.clone()),
-                _ => None,
-            },
-            invitee: invitee.to_string(),
-            role: Some(Self::from_native(level).to_string()),
-            request_id: http::request_id(&response),
-        };
-        // GitLab answers `201` with `"status": "error"` and a message for each invitee it refused...
-        if answer["status"] != "error" {
-            return Ok(invited);
-        }
-        let message = answer["message"].to_string();
-        if message.contains("already") {
-            return Ok(Invitation {
-                id: None,
-                ..invited
+        Ok(roles
+            .iter()
+            .filter_map(|role| {
+                let id = role["id"].as_u64()?;
+                let base = level(&role["base_access_level"]);
+                Some(CustomRole {
+                    id: id.to_string(),
+                    name: http::text(&role["name"]),
+                    description: http::optional(&role["description"]),
+                    base: Self::from_native(base),
+                    // Each permission is a field that says whether the role has it...
+                    permissions: role
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, held)| **held == true)
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                    permission: Self::custom_role(base, id),
+                })
+            })
+            .collect())
+    }
+
+    /// From GraphQL, the only API that lists them.
+    async fn role_permissions(&self, _org: &str) -> Result<Vec<RolePermission>> {
+        let url = format!("{}/graphql", self.url.trim_end_matches("/v4"));
+        let request = self.request(Method::POST, &url)?.json(json!({
+            "query": "query { memberRolePermissions { nodes { value description } } }"
+        }));
+        let answer = http::send(NAME, request).await?;
+        let found: Value = http::decode(NAME, &answer)?;
+        let Some(nodes) = found["data"]["memberRolePermissions"]["nodes"].as_array() else {
+            return Err(Error::Api {
+                provider: NAME.to_owned(),
+                status: answer.status,
+                message: "its GraphQL API answered no member role permissions".to_owned(),
             });
+        };
+        Ok(nodes
+            .iter()
+            .map(|node| RolePermission {
+                name: http::text(&node["value"]).to_lowercase(),
+                description: http::optional(&node["description"]),
+                organization: false,
+            })
+            .collect())
+    }
+
+    /// Self-rotation, which the token needs the `api` or `self_rotate` scope for. GitLab revokes
+    /// the whole family of tokens when a revoked one is rotated again.
+    async fn rotate_token(
+        &self,
+        org: Option<&str>,
+        expires_on: Option<Date>,
+    ) -> Result<RotatedToken> {
+        let request = match org {
+            Some(group) => self.api(
+                Method::POST,
+                "/groups/{group}/access_tokens/self/rotate",
+                &[("group", group)],
+            )?,
+            None => self.request(Method::POST, "/personal_access_tokens/self/rotate")?,
         }
-        Err(Error::Api {
+        .json(http::without_nulls(
+            json!({ "expires_at": expires_on.map(|date| date.to_string()) }),
+        ));
+        let answer = http::send_once(NAME, request).await?;
+        let rotated: Value = http::decode(NAME, &answer)?;
+        let token = http::optional(&rotated["token"]).ok_or_else(|| Error::Api {
             provider: NAME.to_owned(),
-            status: response.status,
-            message,
+            status: answer.status,
+            message: "its answer has no token".to_owned(),
+        })?;
+        Ok(RotatedToken {
+            token,
+            expires_on: rotated["expires_at"]
+                .as_str()
+                .and_then(|date| date.parse().ok()),
         })
     }
 
@@ -606,46 +831,17 @@ impl Provider for GitLab {
             .await?;
         Ok(members
             .iter()
-            .map(|value| {
-                member(
-                    value,
-                    Self::from_native(level(&value["access_level"])).to_string(),
-                )
-            })
+            .map(|value| member(value, Self::held_by(value).to_string()))
             .collect())
     }
 
     async fn pending_invitations(&self, org: &str) -> Result<Vec<Invitation>> {
-        let invitations = self
-            .list("/groups/{group}/invitations", &[("group", org)])
-            .await?;
-        Ok(invitations
-            .iter()
-            .map(|invitation| Invitation {
-                id: Some(http::text(&invitation["invite_email"])),
-                invitee: http::text(&invitation["invite_email"]),
-                role: Some(Self::from_native(level(&invitation["access_level"])).to_string()),
-                request_id: None,
-            })
-            .collect())
+        self.invitations("groups", org).await
     }
 
     /// Withdraws the invitation sent to this email address. The address stays out of logs.
     async fn cancel_invitation(&self, org: &str, email: &str) -> Result<Receipt> {
-        let request = self
-            .api(
-                Method::DELETE,
-                "/groups/{group}/invitations/{email}",
-                &[("group", org), ("email", email)],
-            )?
-            .redact_url();
-        http::gone(http::send(NAME, request).await, async {
-            let pending = self.pending_invitations(org).await?;
-            Ok(pending
-                .iter()
-                .any(|pending| pending.invitee.eq_ignore_ascii_case(email)))
-        })
-        .await
+        self.withdraw_invitation("groups", org, email).await
     }
 
     async fn teams(&self, org: &str) -> Result<Vec<Team>> {
@@ -711,6 +907,10 @@ impl Provider for GitLab {
                 member(
                     value,
                     match level(&value["access_level"]) {
+                        // Not a team role, so a team grant leaves them as they are...
+                        _ if value["member_role"]["id"].is_u64() => {
+                            Self::held_by(value).to_string()
+                        }
                         40.. => TeamRole::Maintainer.to_string(),
                         30.. => TeamRole::Member.to_string(),
                         lower => Self::from_native(lower).to_string(),
@@ -728,7 +928,11 @@ impl Provider for GitLab {
         user: &str,
         role: TeamRole,
     ) -> Result<Receipt> {
-        self.upsert_member("groups", &path(org, slug), user, team_level(role), None)
+        let role = match role {
+            TeamRole::Member => Permission::Write,
+            TeamRole::Maintainer => Permission::Maintain,
+        };
+        self.upsert_member("groups", &path(org, slug), user, &role, None)
             .await
     }
 
@@ -748,7 +952,7 @@ impl Provider for GitLab {
             .map(|member| RepoAccess {
                 id: Some(http::text(&member["id"])),
                 subject: Subject::User(http::text(&member["username"])),
-                permission: Self::from_native(level(&member["access_level"])),
+                permission: Self::held_by(member),
             })
             .chain(groups.into_iter().map(|share| RepoAccess {
                 id: Some(share.group.to_string()),
@@ -802,7 +1006,7 @@ impl Provider for GitLab {
         role: &Permission,
         expires_on: Option<Date>,
     ) -> Result<Receipt> {
-        self.upsert_member("groups", org, user, Self::to_native(role)?, expires_on)
+        self.upsert_member("groups", org, user, role, expires_on)
             .await
     }
 
@@ -933,7 +1137,7 @@ impl Provider for GitLab {
             &[("project", &path(org, repo)), ("user", &user.to_string())],
         )?;
         match http::json::<Value>(NAME, request).await {
-            Ok(member) => Ok(Some(Self::from_native(level(&member["access_level"])))),
+            Ok(member) => Ok(Some(Self::held_by(&member))),
             Err(error) if error.is_status(404) => Ok(None),
             Err(error) => Err(error),
         }

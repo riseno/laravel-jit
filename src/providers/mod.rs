@@ -328,6 +328,82 @@ pub trait Provider: Send + Sync + 'static {
         Err(self.unsupported(Operation::RepoInvitation))
     }
 
+    /// The organization's invitations that couldn't be delivered or ran out, with why in
+    /// [`Invitation::failed_reason`].
+    async fn failed_invitations(&self, org: &str) -> Result<Vec<Invitation>> {
+        let _ = org;
+        Err(self.unsupported(Operation::FailedInvitations))
+    }
+
+    /// [`invite`](Self::invite), with the host ending the membership on `expires_on`.
+    async fn invite_until(
+        &self,
+        org: &str,
+        invitee: &Invitee,
+        role: &Permission,
+        expires_on: Date,
+    ) -> Result<Invitation> {
+        let _ = (org, invitee, role, expires_on);
+        Err(self.unsupported(Operation::InviteUntil))
+    }
+
+    /// Invite someone to one repository, until `expires_on` when it's given.
+    async fn invite_to_repo(
+        &self,
+        org: &str,
+        repo: &str,
+        invitee: &Invitee,
+        permission: &Permission,
+        expires_on: Option<Date>,
+    ) -> Result<Invitation> {
+        let _ = (org, repo, invitee, permission, expires_on);
+        Err(self.unsupported(Operation::InviteToRepo))
+    }
+
+    /// The repository's invitations that wait for an answer.
+    async fn repo_invitations(&self, org: &str, repo: &str) -> Result<Vec<Invitation>> {
+        let _ = (org, repo);
+        Err(self.unsupported(Operation::RepoInvitations))
+    }
+
+    /// Withdraw an invitation to a repository, by the ID [`Invitation::id`] gives.
+    async fn cancel_repo_invitation(
+        &self,
+        org: &str,
+        repo: &str,
+        invitation: &str,
+    ) -> Result<Receipt> {
+        let _ = (org, repo, invitation);
+        Err(self.unsupported(Operation::CancelRepoInvitation))
+    }
+
+    /// The custom roles the organization can give, each with the
+    /// [`permission`](CustomRole::permission) that gives it. A host whose plan has none may
+    /// refuse with a `404` or a `422`.
+    async fn custom_roles(&self, org: &str) -> Result<Vec<CustomRole>> {
+        let _ = org;
+        Err(self.unsupported(Operation::CustomRoles))
+    }
+
+    /// The fine-grained permissions a custom role can be made of.
+    async fn role_permissions(&self, org: &str) -> Result<Vec<RolePermission>> {
+        let _ = org;
+        Err(self.unsupported(Operation::RolePermissions))
+    }
+
+    /// Replace the token these credentials are with a new one, which the host answers once. The
+    /// old one stops working at once, so store the new one before anything else. `org` is the
+    /// group of a group access token, or `None` for a personal access token. It's sent once,
+    /// never retried.
+    async fn rotate_token(
+        &self,
+        org: Option<&str>,
+        expires_on: Option<Date>,
+    ) -> Result<RotatedToken> {
+        let _ = (org, expires_on);
+        Err(self.unsupported(Operation::RotateToken))
+    }
+
     /// [`Error::Unsupported`] for this provider.
     fn unsupported(&self, operation: Operation) -> Error {
         Error::Unsupported {
@@ -389,11 +465,19 @@ pub enum Operation {
     GrantRepoUntil,
     InviteToTeams,
     RepoInvitation,
+    FailedInvitations,
+    InviteUntil,
+    InviteToRepo,
+    RepoInvitations,
+    CancelRepoInvitation,
+    CustomRoles,
+    RolePermissions,
+    RotateToken,
 }
 
 impl Operation {
     /// Every operation, in the order of the [`Provider`] methods.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 34] = [
         Self::Invite,
         Self::RemoveMember,
         Self::Members,
@@ -420,6 +504,14 @@ impl Operation {
         Self::GrantRepoUntil,
         Self::InviteToTeams,
         Self::RepoInvitation,
+        Self::FailedInvitations,
+        Self::InviteUntil,
+        Self::InviteToRepo,
+        Self::RepoInvitations,
+        Self::CancelRepoInvitation,
+        Self::CustomRoles,
+        Self::RolePermissions,
+        Self::RotateToken,
     ];
 
     /// The name of the [`Provider`] method, as in `grant_repo`.
@@ -452,6 +544,14 @@ impl Operation {
             Self::GrantRepoUntil => "grant_repo_until",
             Self::InviteToTeams => "invite_to_teams",
             Self::RepoInvitation => "repo_invitation",
+            Self::FailedInvitations => "failed_invitations",
+            Self::InviteUntil => "invite_until",
+            Self::InviteToRepo => "invite_to_repo",
+            Self::RepoInvitations => "repo_invitations",
+            Self::CancelRepoInvitation => "cancel_repo_invitation",
+            Self::CustomRoles => "custom_roles",
+            Self::RolePermissions => "role_permissions",
+            Self::RotateToken => "rotate_token",
         }
     }
 }
@@ -504,6 +604,8 @@ pub struct Invitation {
     pub invitee: String,
     /// Their role once they join, in the provider's words.
     pub role: Option<String>,
+    /// Why it failed, on one that [`Provider::failed_invitations`] lists.
+    pub failed_reason: Option<String>,
     /// The provider's ID for the request.
     pub request_id: Option<String>,
 }
@@ -693,6 +795,47 @@ pub enum InvitationStatus {
     Accepted,
     /// It was withdrawn or declined: it's gone, and the user has no direct access.
     Cancelled,
+}
+
+/// A role an organization defined.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRole {
+    /// The provider's ID for it.
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// The role it adds to.
+    pub base: Permission,
+    /// What it adds, as [`Provider::role_permissions`] names them.
+    pub permissions: Vec<String>,
+    /// What to grant to give it.
+    pub permission: Permission,
+}
+
+/// A fine-grained permission a custom role can hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePermission {
+    pub name: String,
+    pub description: Option<String>,
+    /// Whether it's about the organization itself rather than its repositories.
+    pub organization: bool,
+}
+
+/// A token that replaced the one the credentials had.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RotatedToken {
+    /// The new token. It's answered once.
+    pub token: String,
+    pub expires_on: Option<Date>,
+}
+
+impl fmt::Debug for RotatedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotatedToken")
+            .field("token", &"[redacted]")
+            .field("expires_on", &self.expires_on)
+            .finish()
+    }
 }
 
 #[cfg(any(feature = "github", feature = "bitbucket"))]

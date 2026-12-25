@@ -15,6 +15,9 @@ Unreleased. The first release, for `laravel-rust` 0.5.0.
 - Bitbucket group members, listed, added and removed through API 1.0.
 - Grants with no expiry, `GrantRequest::forever`, when `JIT_ALLOW_FOREVER` allows them. `Grant::expires_at` is an `Option`.
 - `Jit::revoke_and_remove` ends a grant by removing the access rather than putting back what was there.
+- `failed_invitations` on GitHub; GitLab project invitations with `invite_to_repo`, and `invite_until`; `repo_invitations` and `cancel_repo_invitation`.
+- Custom roles: `custom_roles` and `role_permissions` on GitHub and GitLab. GitLab's are written `developer:7`, read back, granted and put back.
+- `rotate_token` for GitLab personal and group access tokens, sent once.
 - `Jit::extend_grant` moves only a grant that needed no approval. For one that did, request a new grant, which is approved anew.
 
 One migration set: `jit_grants`, `jit_audit` and `jit_locks`.

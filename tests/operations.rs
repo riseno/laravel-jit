@@ -3,7 +3,11 @@
 
 mod common;
 
-use common::{answer, ok, provider, request, request as request_to, routes, rsa_key, sent, status};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::{
+    answer, ok, provider, request, request as request_to, route_of, routes, rsa_key, sent, status,
+};
 use laravel::http::client::{self, HttpFake};
 use laravel::testing::prelude::*;
 use laravel::time::civil::date;
@@ -643,7 +647,7 @@ async fn the_fake_answers_every_operation(app: Application) {
     fake.assert_sent(|call| {
         call.operation == Operation::InviteToTeams && call.target.as_deref() == Some("oncall")
     });
-    for operation in &Operation::ALL[16..] {
+    for operation in &Operation::ALL[16..26] {
         assert!(
             fake.calls().iter().any(|call| call.operation == *operation),
             "{operation} wasn't recorded"
@@ -686,4 +690,345 @@ async fn a_bitbucket_group_can_be_granted_for_a_while(app: Application) {
     let maintainer = jit.grant(request.permission(Permission::Admin)).await;
     assert!(maintainer.is_err());
     assert_eq!(puts(), before);
+}
+
+#[laravel::test(app = common::create)]
+async fn failed_organization_invitations_say_why(_app: Application) {
+    let _http = host(&[(
+        "GET /orgs/acme/failed_invitations?per_page=100",
+        ok(json!([{ "id": 4, "email": EMAIL, "failed_reason": "Invitation expired" }])),
+    )]);
+    let failed = provider("github")
+        .await
+        .failed_invitations("acme")
+        .await
+        .unwrap();
+    assert_eq!(failed[0].id.as_deref(), Some("4"));
+    assert_eq!(failed[0].invitee, EMAIL);
+    assert_eq!(
+        failed[0].failed_reason.as_deref(),
+        Some("Invitation expired")
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn gitlab_invites_to_projects_and_until_a_date(_app: Application) {
+    let http = host(&[
+        (
+            "POST /api/v4/projects/acme%2Fapi/invitations",
+            answer(201, json!({ "status": "success" })),
+        ),
+        (
+            "POST /api/v4/groups/acme/invitations",
+            answer(201, json!({ "status": "success" })),
+        ),
+        (
+            "POST /api/v4/projects/acme%2Fweb/invitations",
+            answer(
+                201,
+                json!({ "status": "error", "message": { EMAIL: "Access level is not included in the list" } }),
+            ),
+        ),
+        (
+            "GET /api/v4/projects/acme%2Fapi/invitations?per_page=100",
+            ok(json!([{ "invite_email": EMAIL, "access_level": 30 }])),
+        ),
+        (
+            "DELETE /api/v4/projects/acme%2Fapi/invitations/taylor%40example.com",
+            status(204),
+        ),
+        // Still listed, so the `404` wasn't a withdrawal...
+        (
+            "DELETE /api/v4/projects/acme%2Fapi/invitations/TAYLOR%40example.com",
+            status(404),
+        ),
+    ]);
+    let gitlab = provider("gitlab").await;
+    let invitee = Invitee::Email(EMAIL.into());
+    let ends = date(2027, 1, 31);
+    let body = |route: &str| request(&http, route).json::<serde_json::Value>().unwrap();
+
+    let invited = gitlab
+        .invite_to_repo("acme", "api", &invitee, &Permission::Write, Some(ends))
+        .await
+        .unwrap();
+    assert_eq!(invited.id.as_deref(), Some(EMAIL));
+    assert_eq!(
+        body("POST /api/v4/projects/acme%2Fapi/invitations"),
+        json!({ "email": EMAIL, "access_level": 30, "expires_at": "2027-01-31" })
+    );
+    gitlab
+        .invite_until("acme", &invitee, &Permission::Read, ends)
+        .await
+        .unwrap();
+    assert_eq!(
+        body("POST /api/v4/groups/acme/invitations"),
+        json!({ "email": EMAIL, "access_level": 20, "expires_at": "2027-01-31" })
+    );
+    let refused = gitlab
+        .invite_to_repo("acme", "web", &invitee, &Permission::Read, None)
+        .await;
+    assert!(matches!(refused, Err(Error::Api { .. })), "{refused:?}");
+
+    let pending = gitlab.repo_invitations("acme", "api").await.unwrap();
+    assert_eq!(pending[0].role.as_deref(), Some("write"));
+    gitlab
+        .cancel_repo_invitation("acme", "api", EMAIL)
+        .await
+        .unwrap();
+    let kept = gitlab
+        .cancel_repo_invitation("acme", "api", "TAYLOR@example.com")
+        .await
+        .unwrap_err();
+    assert!(kept.is_status(404), "{kept:?}");
+}
+
+#[laravel::test(app = common::create)]
+async fn github_lists_and_withdraws_repository_invitations(_app: Application) {
+    let _http = host(&[
+        (
+            "GET /repos/acme/api/invitations?per_page=100",
+            ok(
+                json!([{ "id": 1, "invitee": { "login": "octocat" }, "permissions": "write", "expired": true }]),
+            ),
+        ),
+        ("DELETE /repos/acme/api/invitations/2", status(404)),
+        ("DELETE /repos/acme/api/invitations/1", status(403)),
+    ]);
+    let github = provider("github").await;
+
+    let pending = github.repo_invitations("acme", "api").await.unwrap();
+    assert_eq!(pending[0].invitee, "octocat");
+    assert_eq!(pending[0].failed_reason.as_deref(), Some("expired"));
+    // One that's gone isn't an error, and a refusal is...
+    github
+        .cancel_repo_invitation("acme", "api", "2")
+        .await
+        .unwrap();
+    let refused = github.cancel_repo_invitation("acme", "api", "1").await;
+    assert!(refused.unwrap_err().is_status(403));
+}
+
+#[laravel::test(app = common::create)]
+async fn custom_roles_and_their_permissions(app: Application) {
+    let _http = host(&[
+        (
+            "GET /orgs/acme/custom-repository-roles",
+            ok(
+                json!({ "total_count": 1, "custom_roles": [{ "id": 8, "name": "deployer",
+                "base_role": "write", "permissions": ["delete_issue"] }] }),
+            ),
+        ),
+        (
+            "GET /orgs/acme/repository-fine-grained-permissions",
+            ok(json!([{ "name": "delete_issue", "description": "Delete issues" }])),
+        ),
+        (
+            "GET /orgs/acme/organization-fine-grained-permissions",
+            ok(json!([{ "name": "read_audit_log" }])),
+        ),
+        // A self-managed GitLab lists its own, and gitlab.com a group's...
+        (
+            "GET /api/v4/member_roles?per_page=100",
+            ok(
+                json!([{ "id": 7, "name": "Reviewer", "base_access_level": 30, "read_code": true,
+                "admin_web_hook": false, "group_id": null }]),
+            ),
+        ),
+        (
+            "GET /api/v4/groups/acme/member_roles?per_page=100",
+            ok(json!([])),
+        ),
+        (
+            "POST /api/graphql",
+            ok(json!({ "data": { "memberRolePermissions": { "nodes": [
+                { "value": "READ_CODE", "description": "Read code" }] } } })),
+        ),
+    ]);
+    let github = provider("github").await;
+    let roles = github.custom_roles("acme").await.unwrap();
+    assert_eq!(roles[0].base, Permission::Write);
+    assert_eq!(roles[0].permission, Permission::Native("deployer".into()));
+    let permissions = github.role_permissions("acme").await.unwrap();
+    assert_eq!(permissions.len(), 2);
+    assert!(permissions[1].organization);
+
+    let gitlab = provider("gitlab").await;
+    let roles = gitlab.custom_roles("acme").await.unwrap();
+    assert_eq!(roles[0].permissions, ["read_code"]);
+    assert_eq!(
+        roles[0].permission,
+        Permission::Native("developer:7".into())
+    );
+    assert_eq!(
+        gitlab.role_permissions("acme").await.unwrap()[0].name,
+        "read_code"
+    );
+    let cloud = app
+        .resolve::<Jit>()
+        .await
+        .build(laravel_jit::GitLabConfig::token("t"))
+        .unwrap();
+    assert!(cloud.custom_roles("acme").await.unwrap().is_empty());
+}
+
+#[laravel::test(app = common::create)]
+async fn a_plan_without_custom_roles_is_an_error(_app: Application) {
+    let _http = client::fake()
+        .with(
+            "gitlab.test/api/graphql",
+            json!({ "errors": [{ "message": "no" }] }),
+        )
+        .with("*", status(404));
+    for name in ["github", "gitlab"] {
+        let provider = provider(name).await;
+        let error = provider.custom_roles("acme").await.unwrap_err();
+        assert!(error.is_status(404), "{error:?}");
+        assert!(provider.role_permissions("acme").await.is_err());
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_gitlab_custom_role_is_given_and_put_back(app: Application) {
+    let members = "/api/v4/projects/acme%2Fapi/members";
+    let listed = |level: u16, role: serde_json::Value| {
+        ok(json!([{ "id": 1, "username": "octocat", "access_level": level, "member_role": role }]))
+    };
+    let rest = routes(&[
+        ("GET /api/v4/projects/acme%2Fapi", ok(json!({ "id": 3 }))),
+        (
+            "GET /api/v4/projects/3",
+            ok(json!({ "path_with_namespace": "acme/api" })),
+        ),
+        (&format!("POST {members}"), status(409)),
+        (&format!("PUT {members}/1"), ok(json!({}))),
+    ]);
+    // The member has a custom role until the grant changes it...
+    let changed = AtomicBool::new(false);
+    let listing = format!("GET {members}?per_page=100");
+    let http = client::fake().with("*", move |sent: &client::Request| {
+        if route_of(sent) != listing {
+            changed.fetch_or(sent.method() == "PUT", Ordering::SeqCst);
+            return rest(sent);
+        }
+        if changed.load(Ordering::SeqCst) {
+            listed(40, serde_json::Value::Null)
+        } else {
+            listed(30, json!({ "id": 7 }))
+        }
+    });
+    let jit = app.resolve::<Jit>().await;
+    let grant = jit
+        .grant(
+            GrantRequest::new("gitlab", "acme")
+                .repo("api")
+                .user("1")
+                .permission(Permission::Maintain)
+                .reason("INC-1")
+                .requester("taylor@example.com"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.prior.as_deref(), Some("developer:7"));
+    let put = format!("PUT {members}/1");
+    let body = || request(&http, &put).json::<serde_json::Value>().unwrap();
+    assert_eq!(body(), json!({ "access_level": 40 }));
+
+    jit.revoke(grant.id, "taylor").await.unwrap();
+    assert_eq!(body(), json!({ "access_level": 30, "member_role_id": 7 }));
+}
+
+#[laravel::test(app = common::create)]
+async fn a_custom_role_isnt_shared_with_a_group(_app: Application) {
+    let http = host(&[("GET /api/v4/groups/sre", ok(json!({ "id": 8 })))]);
+    let gitlab = provider("gitlab").await;
+    let role = Permission::Native("developer:7".into());
+    let error = gitlab
+        .grant_repo("acme", "api", &Subject::Team("sre".into()), &role)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)), "{error:?}");
+    assert!(sent(&http).iter().all(|route| route.starts_with("GET")));
+    // Only the same role, or an owner, has what a custom role gives...
+    assert!(gitlab.covers(&role, &Permission::Write));
+    assert!(!gitlab.covers(&Permission::Maintain, &role));
+    assert!(gitlab.covers(&Permission::Admin, &role));
+    assert_eq!(gitlab.parse_permission("30:7"), role);
+}
+
+#[laravel::test(app = common::create)]
+async fn a_token_is_rotated_once(_app: Application) {
+    let http = client::fake()
+        .with(
+            "gitlab.test/api/v4/personal_access_tokens/self/rotate",
+            json!({ "token": "glpat-new", "expires_at": "2027-03-01" }),
+        )
+        .with(
+            "gitlab.test/api/v4/groups/acme/access_tokens/self/rotate",
+            status(503),
+        );
+    let gitlab = provider("gitlab").await;
+
+    let rotated = gitlab
+        .rotate_token(None, Some(date(2027, 3, 1)))
+        .await
+        .unwrap();
+    assert_eq!(rotated.token, "glpat-new");
+    assert_eq!(rotated.expires_on, Some(date(2027, 3, 1)));
+    assert!(!format!("{rotated:?}").contains("glpat-new"));
+
+    // A `503` isn't retried: a second rotation would revoke every token of the family...
+    let error = gitlab.rotate_token(Some("acme"), None).await.unwrap_err();
+    assert!(error.is_status(503), "{error:?}");
+    http.assert_sent_count(2);
+}
+
+#[laravel::test(app = common::create)]
+async fn the_fake_answers_the_rest(app: Application) {
+    let http = client::fake().prevent_stray_requests();
+    let jit = app.resolve::<Jit>().await;
+    let fake = jit.fake();
+    let github = jit.provider("github").unwrap();
+    let gitlab = jit.provider("gitlab").unwrap();
+    let invitee = Invitee::Email(EMAIL.into());
+    let ends = date(2027, 1, 31);
+
+    gitlab
+        .invite_until("acme", &invitee, &Permission::Read, ends)
+        .await
+        .unwrap();
+    gitlab
+        .invite_to_repo("acme", "api", &invitee, &Permission::Read, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        gitlab.repo_invitations("acme", "api").await.unwrap().len(),
+        1
+    );
+    gitlab
+        .cancel_repo_invitation("acme", "api", EMAIL)
+        .await
+        .unwrap();
+    assert!(
+        gitlab
+            .repo_invitations("acme", "api")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(github.failed_invitations("acme").await.unwrap().is_empty());
+    assert!(github.custom_roles("acme").await.unwrap().is_empty());
+    assert!(github.role_permissions("acme").await.unwrap().is_empty());
+    let rotated = gitlab.rotate_token(None, None).await.unwrap();
+    assert_eq!(rotated.token, "fake-token");
+
+    for operation in &Operation::ALL[26..] {
+        assert!(
+            fake.calls().iter().any(|call| call.operation == *operation),
+            "{operation} wasn't recorded"
+        );
+    }
+    let error = github.rotate_token(None, None).await.unwrap_err();
+    assert!(matches!(error, Error::Unsupported { .. }), "{error:?}");
+    http.assert_nothing_sent();
 }
