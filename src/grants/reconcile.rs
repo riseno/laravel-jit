@@ -26,7 +26,8 @@ impl Jit {
     ///
     /// # Errors
     ///
-    /// Fails when the database can't be read, or a provider can't be asked.
+    /// Fails when the database can't be read, or a registered provider can't be asked. A grant
+    /// whose connection can't be asked is listed as drift, with why.
     pub async fn reconcile(&self) -> laravel::Result<Vec<Drift>> {
         let since = now().checked_sub(24.hours())?;
         let live = self.grants(&[Status::Applying, Status::Active]).await?;
@@ -52,9 +53,31 @@ impl Jit {
                 });
                 continue;
             }
-            let provider = self.provider(&grant.provider)?;
             // ponytail: one listing of the target per grant; cache them by target if there are many.
-            let actual = held(&*provider, &grant).await?;
+            let asked = async {
+                let provider = self
+                    .provider_for(&grant.provider, grant.connection.as_deref())
+                    .await?;
+                let actual = held(&*provider, &grant).await?;
+                Ok::<_, crate::Error>((provider, actual))
+            };
+            let (provider, actual) = match asked.await {
+                Ok(answer) => answer,
+                // One connection's trouble doesn't hide the others' drift...
+                Err(error) if grant.connection.is_some() => {
+                    drift.push(Drift {
+                        expected: if grant.status == Status::Active {
+                            grant.access()
+                        } else {
+                            grant.prior.clone().unwrap_or_else(|| "none".to_owned())
+                        },
+                        actual: format!("unknown: {error}"),
+                        grant,
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let (expected, matches) = if grant.status == Status::Active {
                 let matches = actual.as_deref().is_some_and(|actual| {
                     covers(&*provider, &grant.target, actual, &grant.access())
@@ -78,9 +101,10 @@ impl Jit {
     }
 }
 
-fn key(grant: &Grant) -> (String, String, Target, Subject) {
+fn key(grant: &Grant) -> (String, Option<String>, String, Target, Subject) {
     (
         grant.provider.clone(),
+        grant.connection.clone(),
         grant.org.clone(),
         grant.target.clone(),
         grant.subject.clone(),

@@ -91,6 +91,8 @@ pub struct AuditEntry {
     pub action: Action,
     pub actor: String,
     pub provider: String,
+    /// The grant's connection, as [`Grant::connection`](crate::Grant) has it.
+    pub connection: Option<String>,
     pub org: String,
     /// The repository or team, as in `repo api`.
     pub target: Option<String>,
@@ -111,6 +113,7 @@ struct AuditRow {
     action: String,
     actor: String,
     provider: String,
+    connection: Option<String>,
     org: String,
     target: Option<String>,
     subject: Option<String>,
@@ -132,6 +135,7 @@ impl From<AuditRow> for AuditEntry {
                 .unwrap_or(Action::Failed),
             actor: row.actor,
             provider: row.provider,
+            connection: row.connection,
             org: row.org,
             target: row.target,
             subject: row.subject,
@@ -152,6 +156,7 @@ impl Entry {
     pub(crate) fn of(grant: &Grant, action: Action, actor: &str) -> Self {
         Self::new(&grant.provider, &grant.org, action, actor)
             .with("grant_id", grant.id)
+            .with("connection", &grant.connection)
             .with("target", grant.target.to_string())
             .with("subject", grant.subject.to_string())
             .dry_run(grant.dry_run)

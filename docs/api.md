@@ -97,6 +97,13 @@ API 2.0 has no endpoints to invite people, remove them from a workspace, or crea
 
 Each takes `.url(..)`. Other ways to sign in, such as a GitHub token or a Bitbucket OAuth consumer, set the config's public fields, as in `GitHubConfig { token: Some(token), app_id: None, app_private_key: None, app_installation_id: None, url }`.
 
+### Grants through a connection
+
+| Method | Does |
+| --- | --- |
+| `JitServiceProvider::connections_using(async \|name: String\| ..)` | Resolves a connection's name to its credentials, any of the above |
+| `GrantRequest::connection(name)` | Grants through them, kept as `Grant::connection` and `AuditEntry::connection` |
+
 ## Capabilities
 
 What each built-in provider supports, as `Provider::capabilities()` and `jit:capabilities` report it. The rest fail with `Error::Unsupported { provider, operation }`.
@@ -144,6 +151,7 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 | Variant | When | Status |
 | --- | --- | --- |
 | `Unsupported` | The host can't do this | 501 |
+| `Connection` | A grant's connection gave no usable credentials | 500 |
 | `UnknownProvider` | No provider has that name | 404 |
 | `NotConfigured` | Credentials are missing | 500 |
 | `Invalid` | The input or a credential can't be used | 422 |

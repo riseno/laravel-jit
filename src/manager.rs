@@ -31,6 +31,11 @@ pub struct Jit {
     #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
     built: Mutex<HashMap<[u8; 32], Arc<dyn Provider>>>,
     fake: RwLock<Option<JitFake>>,
+    #[cfg(all(
+        feature = "database",
+        any(feature = "github", feature = "gitlab", feature = "bitbucket")
+    ))]
+    pub(crate) connections: Option<crate::grants::connections::Resolver>,
     #[cfg(feature = "database")]
     pub(crate) approval: Option<crate::grants::ApprovalRule>,
     #[cfg(feature = "database")]
@@ -80,8 +85,9 @@ impl Jit {
     /// # Ok(()) }
     /// ```
     ///
-    /// Grants take a provider by its registered name, not a built one, as the scheduler has to
-    /// end them without the request that made them.
+    /// A grant goes through credentials like these by naming them, with
+    /// `GrantRequest::connection`, as the scheduler has to end it without the request that made
+    /// it.
     ///
     /// # Errors
     ///

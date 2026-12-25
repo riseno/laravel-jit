@@ -115,6 +115,8 @@ impl fmt::Display for Status {
 #[derive(Debug, Clone)]
 pub struct GrantRequest {
     pub provider: String,
+    /// Whose credentials to use, as [`connection`](Self::connection) says.
+    pub connection: Option<String>,
     pub org: String,
     pub target: Option<Target>,
     pub subject: Option<Subject>,
@@ -135,6 +137,7 @@ impl GrantRequest {
     pub fn new(provider: impl Into<String>, org: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),
+            connection: None,
             org: org.into(),
             target: None,
             subject: None,
@@ -145,6 +148,17 @@ impl GrantRequest {
             requester: String::new(),
             dry_run: false,
         }
+    }
+
+    /// Grant through the application's own credentials, such as one tenant's, in place of the
+    /// registered provider's: `name` is what
+    /// [`JitServiceProvider::connections_using`](crate::JitServiceProvider::connections_using)
+    /// resolves, each time the grant is applied, ended or reconciled. The grant keeps the name,
+    /// never the credentials.
+    #[must_use]
+    pub fn connection(mut self, name: impl Into<String>) -> Self {
+        self.connection = Some(name.into());
+        self
     }
 
     /// Access to a repository.
@@ -218,6 +232,8 @@ impl GrantRequest {
 pub struct Grant {
     pub id: i64,
     pub provider: String,
+    /// The connection whose credentials it goes through, or `None` for the registered provider.
+    pub connection: Option<String>,
     pub org: String,
     pub target: Target,
     pub subject: Subject,
@@ -259,6 +275,7 @@ impl Grant {
 pub(crate) struct GrantRow {
     id: i64,
     provider: String,
+    connection: Option<String>,
     org: String,
     target_type: String,
     target: String,
@@ -286,6 +303,7 @@ impl From<GrantRow> for Grant {
         Self {
             id: row.id,
             provider: row.provider,
+            connection: row.connection,
             org: row.org,
             target: match row.target_type.as_str() {
                 "team" => Target::Team(row.target),

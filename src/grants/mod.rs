@@ -11,6 +11,7 @@ pub use crate::models::grant::{Grant, GrantRequest, Status, Target};
 use crate::{Error, Jit, JitConfig, Operation, Provider, Subject, TeamRole};
 
 pub(crate) mod approvals;
+pub(crate) mod connections;
 pub(crate) mod reconcile;
 pub(crate) mod scheduler;
 
@@ -176,7 +177,11 @@ impl Jit {
     /// refuses to apply it, the grant is `failed` and the provider's error is returned.
     pub async fn grant(&self, request: GrantRequest) -> laravel::Result<Grant> {
         let config = laravel::config().section::<JitConfig>().clone();
-        let provider = self.provider(&request.provider)?;
+        let connection = request.connection.as_deref();
+        if connection.is_some_and(|name| name.trim().is_empty()) {
+            return Err(abort(422, "A grant's connection can't be blank."));
+        }
+        let provider = self.provider_for(&request.provider, connection).await?;
         let (Some(target), Some(subject)) = (&request.target, &request.subject) else {
             return Err(abort(
                 422,
@@ -230,6 +235,7 @@ impl Jit {
             .insert_get_id(
                 Values::new()
                     .set("provider", &request.provider)
+                    .set("connection", &request.connection)
                     .set("org", &request.org)
                     .set("target_type", target.kind())
                     .set("target", target.name())
@@ -291,9 +297,11 @@ impl Jit {
         let applied = if grant.dry_run {
             Ok((None, None, false, None))
         } else {
-            let provider = self.provider(&grant.provider)?;
             let others = self.overlapping(grant).await?;
             async {
+                let provider = self
+                    .provider_for(&grant.provider, grant.connection.as_deref())
+                    .await?;
                 let has = |level: &Option<String>| {
                     level
                         .as_deref()
@@ -371,6 +379,7 @@ impl Jit {
                 other.id != grant.id
                     && !other.dry_run
                     && other.provider == grant.provider
+                    && other.connection == grant.connection
                     && other.org == grant.org
                     && other.target.kind() == grant.target.kind()
                     && other
@@ -402,22 +411,28 @@ impl Jit {
         let ended = if grant.dry_run {
             Ok((grant.prior.clone(), false, None))
         } else {
-            let provider = self.provider(&grant.provider)?;
             let others = self.overlapping(&grant).await?;
-            let kept = remaining(&*provider, &grant, &others);
-            if grant.preexisting
-                || kept
-                    .as_deref()
-                    .is_some_and(|kept| covers(&*provider, &grant.target, kept, &access))
-            {
-                Ok((kept, true, None))
-            } else {
+            // A connection that can't be used counts as a refusal, so it holds up only its own
+            // grants...
+            async {
+                let provider = self
+                    .provider_for(&grant.provider, grant.connection.as_deref())
+                    .await?;
+                let kept = remaining(&*provider, &grant, &others);
+                if grant.preexisting
+                    || kept
+                        .as_deref()
+                        .is_some_and(|kept| covers(&*provider, &grant.target, kept, &access))
+                {
+                    return Ok((kept, true, None));
+                }
                 let receipt = match &kept {
-                    Some(kept) => give(&*provider, &grant, kept).await,
-                    None => take(&*provider, &grant).await,
+                    Some(kept) => give(&*provider, &grant, kept).await?,
+                    None => take(&*provider, &grant).await?,
                 };
-                receipt.map(|receipt| (kept, false, Some(receipt)))
+                Ok::<_, Error>((kept, false, Some(receipt)))
             }
+            .await
         };
         let (kept, unchanged, receipt) = match ended {
             Ok(ended) => ended,

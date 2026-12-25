@@ -6,6 +6,7 @@ Unreleased. The first release, for `laravel-rust` 0.5.0.
 
 - GitHub, GitLab and Bitbucket Cloud providers in one vocabulary: invitations, members, teams and repository access. Third parties add their own with `Jit::extend`.
 - Credentials at runtime, per tenant, with `Jit::build` and `Jit::forget`: a GitHub App installation, a GitLab token or a Bitbucket API token. A provider is kept per credential, and no secret is shown in `Debug` output.
+- Grants through a tenant's credentials: `GrantRequest::connection`, resolved by `JitServiceProvider::connections_using`.
 - Time-limited grants with approvals, expiry by the scheduler, reconciling, an append-only audit log, events and `jit:*` commands, with the `database` feature.
 - `Jit::fake` for applications' tests.
 

@@ -116,6 +116,9 @@ mod grants {
         provider: String,
         /// The organization, group or workspace.
         org: String,
+        /// Whose credentials to use, as the application's `connections_using` resolves it.
+        #[arg(long)]
+        connection: Option<String>,
         /// The repository to give access to.
         #[arg(long, conflicts_with = "team", required_unless_present = "team")]
         repo: Option<String>,
@@ -153,6 +156,9 @@ mod grants {
                 .permission(Permission::from(self.permission.as_str()))
                 .reason(self.reason)
                 .requester(self.requester);
+            if let Some(connection) = self.connection {
+                request = request.connection(connection);
+            }
             request = match (self.repo, self.team) {
                 (Some(repo), _) => request.repo(repo),
                 (None, Some(team)) => request.team(team),
@@ -256,6 +262,7 @@ mod grants {
                 [
                     "ID",
                     "Provider",
+                    "Connection",
                     "Org",
                     "Target",
                     "Subject",
@@ -285,13 +292,22 @@ mod grants {
             }
             console.table(
                 [
-                    "ID", "Provider", "Org", "Target", "Subject", "Status", "Expected", "Actual",
+                    "ID",
+                    "Provider",
+                    "Connection",
+                    "Org",
+                    "Target",
+                    "Subject",
+                    "Status",
+                    "Expected",
+                    "Actual",
                 ],
                 drift.iter().map(|drift| {
                     let grant = &drift.grant;
                     [
                         grant.id.to_string(),
                         grant.provider.clone(),
+                        grant.connection.clone().unwrap_or_default(),
                         grant.org.clone(),
                         grant.target.to_string(),
                         grant.subject.to_string(),
@@ -306,10 +322,11 @@ mod grants {
         }
     }
 
-    fn row(grant: &Grant) -> [String; 9] {
+    fn row(grant: &Grant) -> [String; 10] {
         [
             grant.id.to_string(),
             grant.provider.clone(),
+            grant.connection.clone().unwrap_or_default(),
             grant.org.clone(),
             grant.target.to_string(),
             grant.subject.to_string(),

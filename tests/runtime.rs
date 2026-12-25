@@ -4,11 +4,12 @@
 mod common;
 
 use common::{GITHUB_TOKEN, answer, ok, rsa_key, status};
+use laravel::http::Method;
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_jit::{
-    BitbucketConfig, Error, GitHubConfig, GitLabConfig, GrantRequest, Jit, Operation, Permission,
-    Status, Subject,
+    BitbucketConfig, Credentials, Error, GitHubConfig, GitLabConfig, GrantRequest, Jit,
+    JitServiceProvider, Operation, Permission, Status, Subject,
 };
 use std::sync::Arc;
 
@@ -242,4 +243,148 @@ async fn a_tenants_grant_goes_to_their_gitlab(app: Application) {
     fake.assert_sent(|call| {
         call.operation == Operation::GrantRepo && call.used(GitLabConfig::token("tenant-a"))
     });
+}
+
+/// Each connection is a GitLab of its own, with a token of its own. `gone` has no credentials,
+/// and `bitbucket` has another host's.
+fn with_connections() -> Application {
+    common::configure_with(
+        JitServiceProvider::new().connections_using(async |name: String| match name.as_str() {
+            "gone" => Err(laravel::abort_with(404, "no such connection".to_owned())),
+            "bitbucket" => Ok(Credentials::from(BitbucketConfig::api_token("a@b.c", "bb"))),
+            _ => Ok(connected(&name).into()),
+        }),
+    )
+    .create()
+}
+
+fn connected(name: &str) -> GitLabConfig {
+    GitLabConfig::token(format!("token-{name}")).url(format!("https://{name}.test"))
+}
+
+fn through(connection: &str) -> GrantRequest {
+    GrantRequest::new("gitlab", "acme")
+        .connection(connection)
+        .repo("api")
+        .user("12")
+        .permission(Permission::Write)
+        .reason("INC-1")
+        .requester("taylor@example.com")
+}
+
+/// A GitLab project without members or groups it's shared with, which takes every change.
+fn gitlab() -> client::HttpFake {
+    client::fake().with("*", |request: &client::Request| {
+        if *request.method() != Method::GET {
+            status(201)
+        } else if request.url().contains("/members") {
+            ok(json!([]))
+        } else {
+            ok(json!({ "shared_with_groups": [] }))
+        }
+    })
+}
+
+#[laravel::test(app = with_connections)]
+async fn a_grant_uses_its_connections_credentials_from_start_to_expiry(app: Application) {
+    let http = gitlab();
+    let jit = app.resolve::<Jit>().await;
+
+    let a = jit.grant(through("a")).await.unwrap();
+    let b = jit.grant(through("b")).await.unwrap();
+    assert_eq!(a.connection.as_deref(), Some("a"));
+    // The same names on another connection are another host's, with nothing there before.
+    assert_eq!((b.preexisting, b.prior), (false, None));
+    app.travel(2.hours());
+    let expiry = jit.expire().await.unwrap();
+    assert_eq!((expiry.expired.len(), expiry.failed.len()), (2, 0));
+
+    let sent = http.sent();
+    for name in ["a", "b"] {
+        let its_own: Vec<_> = sent
+            .iter()
+            .filter(|request| request.url().starts_with(&format!("https://{name}.test/")))
+            .collect();
+        assert!(
+            its_own
+                .iter()
+                .any(|request| *request.method() == Method::DELETE)
+        );
+        for request in its_own {
+            let bearer = format!("Bearer token-{name}");
+            assert!(request.has_header("authorization", &bearer));
+        }
+    }
+    assert!(
+        sent.iter()
+            .all(|request| !request.url().contains("gitlab.test")),
+        "the environment's GitLab was asked"
+    );
+    let audit = jit.audit(Some(a.id)).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .all(|entry| entry.connection.as_deref() == Some("a"))
+    );
+}
+
+#[laravel::test(app = with_connections)]
+async fn a_connection_that_stops_working_holds_up_only_its_own_grants(app: Application) {
+    let _http = gitlab();
+    let jit = app.resolve::<Jit>().await;
+    let a = jit.grant(through("a")).await.unwrap();
+    let b = jit.grant(through("b")).await.unwrap();
+    // As when the tenant behind `a` removes it.
+    laravel::db::table("jit_grants")
+        .filter(laravel::db::col("id").eq(a.id))
+        .update(laravel::db::Values::new().set("connection", "gone"))
+        .await
+        .unwrap();
+
+    let drift = jit.reconcile().await.unwrap();
+    assert!(
+        drift
+            .iter()
+            .any(|drift| drift.grant.id == a.id && drift.actual.starts_with("unknown: ")),
+        "{drift:?}"
+    );
+
+    app.travel(2.hours());
+    let expiry = jit.expire().await.unwrap();
+    assert_eq!(expiry.expired[0].id, b.id);
+    assert_eq!(expiry.failed[0].0.id, a.id);
+    let stuck = jit.find(a.id).await.unwrap().unwrap();
+    assert_eq!((stuck.status, stuck.attempts), (Status::Active, 1));
+    assert!(stuck.last_error.unwrap().contains("connection `gone`"));
+}
+
+#[laravel::test(app = with_connections)]
+async fn a_grant_is_refused_without_its_connections_credentials(app: Application) {
+    let http = client::fake();
+    let jit = app.resolve::<Jit>().await;
+
+    for connection in ["gone", "bitbucket", " "] {
+        assert!(
+            jit.grant(through(connection)).await.is_err(),
+            "{connection}"
+        );
+    }
+    assert!(jit.grants(&[]).await.unwrap().is_empty());
+    http.assert_nothing_sent();
+}
+
+#[laravel::test(app = with_connections)]
+async fn the_fake_tells_which_connection_a_grant_used(app: Application) {
+    let http = client::fake().prevent_stray_requests();
+    let jit = app.resolve::<Jit>().await;
+    let fake = jit.fake();
+
+    let grant = jit.grant(through("a")).await.unwrap();
+    jit.revoke(grant.id, "taylor").await.unwrap();
+
+    for operation in [Operation::GrantRepo, Operation::RevokeRepo] {
+        fake.assert_sent(|call| call.operation == operation && call.used(connected("a")));
+    }
+    assert!(fake.calls().iter().all(|call| !call.used(connected("b"))));
+    http.assert_nothing_sent();
 }

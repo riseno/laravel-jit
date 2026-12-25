@@ -9,6 +9,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("action").length(16);
             table.string("actor");
             table.string("provider").length(64);
+            table.string("connection").nullable();
             table.string("org");
             table.string("target").nullable();
             table.string("subject").nullable();

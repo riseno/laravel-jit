@@ -5,6 +5,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .create("jit_grants", |table| {
             table.id();
             table.string("provider").length(64);
+            table.string("connection").nullable();
             table.string("org");
             table.string("target_type").length(16);
             table.string("target");

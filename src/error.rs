@@ -31,6 +31,12 @@ pub enum Error {
         provider: String,
         missing: &'static str,
     },
+    /// A grant's connection gave no usable credentials: see
+    /// `JitServiceProvider::connections_using`.
+    #[error(
+        "connection `{connection}` can't be used: {message}. Fix its credentials, and the next try asks for them again"
+    )]
+    Connection { connection: String, message: String },
     /// The input can't be sent to the provider, such as an unknown native level.
     #[error("{0}")]
     #[status(422)]

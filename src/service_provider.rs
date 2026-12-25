@@ -25,6 +25,11 @@ type Factory = Arc<dyn Fn(&Config) -> Arc<dyn Provider> + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct JitServiceProvider {
     providers: Vec<(String, Factory)>,
+    #[cfg(all(
+        feature = "database",
+        any(feature = "github", feature = "gitlab", feature = "bitbucket")
+    ))]
+    connections: Option<crate::grants::connections::Resolver>,
     #[cfg(feature = "database")]
     approval: Option<crate::grants::ApprovalRule>,
     #[cfg(feature = "database")]
@@ -74,6 +79,44 @@ impl JitServiceProvider {
             name.into(),
             Arc::new(move |config| Arc::new(factory(config)) as Arc<dyn Provider>),
         ));
+        self
+    }
+
+    /// Give a connection's credentials to the grants that name it with
+    /// `GrantRequest::connection`, such as one tenant's. It runs whenever such a grant is applied,
+    /// ended or reconciled, the scheduler's run included, so it mustn't depend on a request. The
+    /// credentials must be for the grant's provider. When it fails, only that connection's grants
+    /// do, and ending them is tried again:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "gitlab")]
+    /// # fn example() {
+    /// use laravel_jit::{GitLabConfig, JitServiceProvider};
+    ///
+    /// # async fn gitlab_token_of(_: &str) -> laravel::Result<String> { Ok(String::new()) }
+    /// let provider = JitServiceProvider::new().connections_using(async |name: String| {
+    ///     let token = gitlab_token_of(&name).await?;
+    ///     Ok(GitLabConfig::token(token))
+    /// });
+    /// # }
+    /// ```
+    #[cfg(all(
+        feature = "database",
+        any(feature = "github", feature = "gitlab", feature = "bitbucket")
+    ))]
+    #[must_use]
+    pub fn connections_using<F, C>(
+        mut self,
+        resolver: impl Fn(String) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = laravel::Result<C>> + Send + 'static,
+        C: Into<crate::Credentials>,
+    {
+        self.connections = Some(Arc::new(move |name| {
+            let credentials = resolver(name);
+            Box::pin(async move { credentials.await.map(Into::into) })
+        }));
         self
     }
 
@@ -135,6 +178,10 @@ impl ServiceProvider for JitServiceProvider {
         }
         #[cfg(feature = "database")]
         {
+            #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+            {
+                jit.connections = self.connections.clone();
+            }
             jit.approval = self.approval.clone();
             jit.self_approval = self.self_approval.clone();
         }

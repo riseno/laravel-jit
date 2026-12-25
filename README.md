@@ -28,6 +28,7 @@ let grant = jit.grant(GrantRequest::new("github", "acme").repo("api").user("octo
 jit.approve(grant.id, &*user, &user.email, GrantPolicy::approve).await?;
 jit.revoke(grant.id, "taylor@example.com").await?;
 jit.reconcile().await?;                                     // where the hosts disagree
+jit.grant(request.connection("organization-42")).await?;    // with that tenant's credentials
 
 // Tests
 let fake = jit.fake();
@@ -39,7 +40,7 @@ Every method, permission, command and setting is in [docs/api.md](docs/api.md).
 - [Installation](#installation)
 - [Providers](#providers)
 - [Credentials at runtime](#credentials-at-runtime)
-- [Just-in-time access](#just-in-time-access)
+- [Just-in-time access](#just-in-time-access): [with a tenant's credentials](#grants-with-a-tenants-credentials)
 - [Writing a provider](#writing-a-provider)
 - [Testing](#testing)
 - [Trying it out](#trying-it-out)
@@ -141,7 +142,7 @@ pub async fn members(jit: Inject<Jit>, tenant: Tenant) -> laravel::Result<()> {
 - `url` is where the secret is sent. Check any address a tenant gives you before you use it.
 - Bitbucket has replaced app passwords with API tokens, so there is no app password constructor.
 
-Grants take a provider by its registered name, not a built one: see [What isn't supported yet](#what-isnt-supported-yet).
+A grant goes through a tenant's credentials by naming its [connection](#grants-with-a-tenants-credentials).
 
 ## Just-in-time access
 
@@ -175,6 +176,40 @@ Before applying a grant, the crate reads the subject's direct access to the targ
 Grants can overlap: two for the same subject on the same target share what the subject had before the first, and ending one leaves the strongest access the others still give. When a `write` grant ends while an `admin` one is active, the subject keeps `admin`, and when the `admin` one ends first, they drop to `write`, not to what they had before. Ending the last of them puts that back. The same goes for team roles.
 
 One change at a time applies or ends a subject's grants on a target, under a lock in the [cache](https://laravel.com/rust/docs/cache#atomic-locks), so a revoke and the expiry run at the same moment end the access once. A change waits up to 30 seconds for another, and fails with a `423` after that. Across servers, use a shared cache store, `database` or `redis`, as the scheduler's `on_one_runner` needs too.
+
+### Grants with a tenant's credentials
+
+A grant is ended later, by the scheduler, so it can't carry a built provider. It names a connection, and your application gives that connection's credentials each time they're needed:
+
+```rust
+use laravel_jit::{GitHubConfig, JitServiceProvider};
+
+use crate::models::GitConnection;
+
+providers.add(JitServiceProvider::new().connections_using(async |name: String| {
+    let connection = GitConnection::find_by_name(&name).await?;
+    Ok(GitHubConfig::app(connection.app_id, connection.private_key, connection.installation_id))
+}));
+```
+
+```rust
+jit.grant(
+    GrantRequest::new("github", "acme")
+        .connection("organization-42")
+        .repo("api")
+        .user("octocat")
+        .permission(Permission::Write)
+        .reason("INC-4521")
+        .requester("taylor@example.com"),
+)
+.await?;
+```
+
+- The grant and its audit entries keep the connection's name, never the credentials. Applying, approving, revoking, expiring and reconciling it all use them, and `jit:grant` takes `--connection`.
+- A connection never falls back to the environment's credentials, and grants of different connections don't share prior access. So don't connect one host's organization under two names, or beside the registered provider: ending a grant of one can remove or restore access the other counts on.
+- The resolver runs in the scheduler too, outside any request, so it must find the connection from its name alone. When it fails, or the host refuses, only that connection's grants fail. A grant that can't be ended stays active and is tried again, as [below](#expiry-extension-and-revocation), and `reconcile` lists it as `unknown`.
+- When an application serves many tenants, check `grant.connection` belongs to the signed-in tenant before approving, revoking or showing a grant. Leave `JIT_APPROVERS` unset, as it emails one list about every tenant.
+- The `jit_*` tables are in the default database. With a database per tenant, call `grant` outside the tenant's, or the scheduler won't find it.
 
 ### Approval
 
@@ -437,7 +472,6 @@ cargo run --example jit-demo -- jit:capabilities
 
 ## What isn't supported yet
 
-- Grants through credentials passed at runtime. A grant names a registered provider, because the scheduler ends it later, without the request that made it. Use a built provider's methods directly, or register a tenant's provider under a name of its own at startup.
 - Bitbucket Cloud invitations, removing workspace members, and creating, changing or deleting groups and their members: API 2.0 has none of these.
 - Bitbucket Data Center and Server, and GitHub's GraphQL API.
 - Grants of organization membership or organization roles. Invitations aren't time-limited.
