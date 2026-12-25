@@ -304,7 +304,7 @@ Running it twice, even at once on two servers, ends nothing twice. Each connecti
 
 A grant is `applying` while the host is asked. When the host's answer is lost, the access is taken back at once and the grant is `failed`, or if that doesn't work either, the next runs try. When the server stops halfway, the grant ends when it runs out, or when you revoke it.
 
-`Jit::extend_grant(id, expires_at, actor)` moves a pending or active grant's expiry, within `JIT_MAX_DURATION` of now. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is. Neither asks a policy, and extending an approved grant doesn't ask for approval again, so authorize whoever calls them in your application.
+`Jit::extend_grant(id, expires_at, actor)` moves an active grant's expiry, within `JIT_MAX_DURATION` of now. A grant that needed approval can't be extended, pending or approved, as that would skip the approval: request a new grant. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is. Neither asks a policy, so authorize whoever calls them in your application.
 
 ### Dry runs
 

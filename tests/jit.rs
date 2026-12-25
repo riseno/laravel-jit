@@ -467,6 +467,29 @@ async fn a_grant_can_be_extended(app: Application) {
 }
 
 #[laravel::test(app = approval_app)]
+async fn an_extension_doesnt_skip_approval(app: Application) {
+    let jit = jit(&app).await;
+    let pending = jit.grant(request()).await.unwrap();
+    let approved = jit.grant(request().repo("web")).await.unwrap();
+    let approved = jit
+        .approve(approved.id, &LEAD, "lead@example.com", GrantPolicy::approve)
+        .await
+        .unwrap();
+    let later = laravel::now().timestamp().checked_add(5.hours()).unwrap();
+
+    for grant in [&pending, &approved] {
+        let error = jit
+            .extend_grant(grant.id, later, "taylor@example.com")
+            .await
+            .unwrap_err();
+        assert_eq!(status_of(&error), 409);
+        assert!(error.to_string().contains("request a new grant"), "{error}");
+        assert_eq!(&jit.find(grant.id).await.unwrap().unwrap(), grant);
+        assert!(!actions(&jit, grant.id).await.contains(&Action::Extended));
+    }
+}
+
+#[laravel::test(app = approval_app)]
 async fn a_grant_can_be_revoked_early(app: Application) {
     let jit = jit(&app).await;
     let pending = jit.grant(request()).await.unwrap();
@@ -1276,13 +1299,9 @@ async fn every_action_is_audited_and_dispatched_with_its_details(app: Applicatio
     let jit = jit(&app).await;
     let approve = |id: i64| jit.approve(id, &LEAD, "lead@example.com", GrantPolicy::approve);
     let started = laravel::now().timestamp();
-    let later = started.checked_add(5.hours()).unwrap();
 
     let revoked = jit.grant(on_github()).await.unwrap();
     approve(revoked.id).await.unwrap();
-    jit.extend_grant(revoked.id, later, "lead@example.com")
-        .await
-        .unwrap();
     jit.revoke(revoked.id, "lead@example.com").await.unwrap();
     let denied = jit.grant(on_github().repo("ops")).await.unwrap();
     jit.deny(
@@ -1310,14 +1329,11 @@ async fn every_action_is_audited_and_dispatched_with_its_details(app: Applicatio
     assert!(refusal.contains("Cannot assign"), "{refusal}");
     assert!(outage.contains("Server Error"), "{outage}");
     let (requester, lead) = ("taylor@example.com", "lead@example.com");
-    let old_expiry = revoked.expires_at.to_string();
-    let new_expiry = later.to_string();
     #[rustfmt::skip]
     let expected = [
         (revoked.id, Action::Requested, requester, "api", None, Some("write"), None, started),
         (revoked.id, Action::Approved, lead, "api", Some("pending"), Some("applying"), None, started),
         (revoked.id, Action::Applied, lead, "api", Some("none"), Some("write"), Some("PUT-API"), started),
-        (revoked.id, Action::Extended, lead, "api", Some(old_expiry.as_str()), Some(new_expiry.as_str()), None, started),
         (revoked.id, Action::Revoked, lead, "api", Some("write"), Some("none"), Some("DELETE-API"), started),
         (denied.id, Action::Requested, requester, "ops", None, Some("write"), None, started),
         (denied.id, Action::Denied, lead, "ops", Some("pending"), Some("Use the read replica"), None, started),

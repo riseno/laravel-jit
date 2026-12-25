@@ -9,5 +9,8 @@ Unreleased. The first release, for `laravel-rust` 0.5.0.
 - Grants through a tenant's credentials: `GrantRequest::connection`, resolved by `JitServiceProvider::connections_using`.
 - Time-limited grants with approvals, expiry by the scheduler, reconciling, an append-only audit log, events and `jit:*` commands, with the `database` feature.
 - `Jit::fake` for applications' tests.
+- `Jit::extend_grant` moves only a grant that needed no approval. For one that did, request a new grant, which is approved anew.
 
 One migration set: `jit_grants`, `jit_audit` and `jit_locks`.
+
+Planned for a later release: a way to close by hand a grant whose repository was deleted or moved to another organization. Until then, ending it is tried again every hour.

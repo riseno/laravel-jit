@@ -841,13 +841,14 @@ impl Jit {
             .collect())
     }
 
-    /// Move a grant's expiry, while it's pending or active. The new expiry is within
-    /// `JIT_MAX_DURATION` of now.
+    /// Move the expiry of a grant that needed no approval, while it's active or being applied. The
+    /// new expiry is within `JIT_MAX_DURATION` of now. A grant that needed approval can't be
+    /// extended, as that would skip it: request a new grant.
     ///
     /// # Errors
     ///
-    /// Fails with a `404` for an unknown grant, a `409` for one that has ended, and a `422` for an
-    /// expiry in the past or too far ahead.
+    /// Fails with a `404` for an unknown grant, a `409` for one that needed approval or has ended,
+    /// and a `422` for an expiry in the past or too far ahead.
     pub async fn extend_grant(
         &self,
         id: i64,
@@ -856,6 +857,15 @@ impl Jit {
     ) -> laravel::Result<Grant> {
         let max = *laravel::config().section::<JitConfig>().max_duration;
         let grant = self.find_or_fail(id).await?;
+        // Only a grant that waited is pending or has an approver...
+        if grant.status == Status::Pending || grant.approver.is_some() {
+            return Err(abort(
+                409,
+                format!(
+                    "Grant {id} needed approval, so it can't be extended: request a new grant, which is approved anew."
+                ),
+            ));
+        }
         let now = now();
         if expires_at <= now || expires_at > now.checked_add(max)? {
             return Err(abort(
@@ -868,7 +878,7 @@ impl Jit {
             // Refusals to end it count from the start, so it alerts again...
             changes = changes.set("attempts", 0);
         }
-        let live = [Status::Pending, Status::Applying, Status::Active];
+        let live = [Status::Applying, Status::Active];
         let extended = transition(id, &live, changes).await?;
         if !extended {
             return Err(abort(409, format!("Grant {id} is {}.", grant.status)));
