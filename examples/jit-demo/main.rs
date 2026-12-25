@@ -65,7 +65,9 @@ impl Demo {
             grant.id,
             grant.subject,
             grant.access(),
-            grant.expires_at
+            grant
+                .expires_at
+                .map_or_else(|| "it's revoked".to_owned(), |at| at.to_string())
         ));
         print_access(console, &*host).await?;
 

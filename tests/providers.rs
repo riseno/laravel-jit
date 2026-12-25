@@ -189,6 +189,28 @@ async fn exercise(provider: &dyn Provider) -> Vec<String> {
         ),
         outcome(provider.revoke_repo("acme", "api", &octocat).await),
         outcome(provider.effective_access("acme", "api", "octocat").await),
+        outcome(provider.find_user("acme", "taylor@example.com").await),
+        outcome(provider.health("acme").await),
+        outcome(provider.repositories("acme", None).await),
+        outcome(provider.projects("acme", None).await),
+        outcome(provider.all_repositories(None).await),
+        outcome(provider.all_groups(None).await),
+        outcome(
+            provider
+                .add_member("acme", "octocat", &Permission::Read, None)
+                .await,
+        ),
+        outcome(
+            provider
+                .invite_to_teams("acme", &invitee, &Permission::Read, &["oncall"])
+                .await,
+        ),
+        outcome(
+            provider
+                .repo_invitation("acme", "api", "1", "octocat")
+                .await,
+        ),
+        outcome(provider.team_members("acme", "developers").await),
     ]
 }
 

@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::http::{self, Pager, Tokens};
 use crate::{
-    Error, Member, Named, Operation, Permission, Provider, Receipt, RepoAccess, Result, Subject,
+    Error, Health, Member, Named, Operation, Page, Permission, Project, Provider, Receipt,
+    RepoAccess, Repository, Result, Subject, Team, TeamRole,
 };
 
 const NAME: &str = "bitbucket";
@@ -91,8 +92,9 @@ impl fmt::Debug for BitbucketConfig {
 /// An organization is a workspace, by its slug, and a repository is a repository slug, or
 /// `project:KEY` for a project's permissions, which its repositories inherit. A user is an
 /// Atlassian account ID or a `{UUID}`, and a team is a group's slug. Bitbucket's API 2.0 can't
-/// invite people, remove them from a workspace, or manage groups or their members, so those
-/// operations are [unsupported](Error::Unsupported).
+/// invite people, remove them from a workspace, or create, change or delete groups, so those
+/// operations are [unsupported](Error::Unsupported). Groups and their members are read and
+/// changed through API 1.0, which Atlassian keeps for them.
 pub struct Bitbucket {
     url: String,
     auth: Auth,
@@ -107,13 +109,21 @@ enum Auth {
 }
 
 impl Bitbucket {
-    /// What API 2.0 supports.
+    /// What API 2.0 supports, and 1.0 for groups.
     pub const CAPABILITIES: &[Operation] = &[
         Operation::Members,
+        Operation::Teams,
+        Operation::TeamMembers,
+        Operation::AddTeamMember,
+        Operation::RemoveTeamMember,
         Operation::RepoAccess,
         Operation::GrantRepo,
         Operation::RevokeRepo,
         Operation::EffectiveAccess,
+        Operation::FindUser,
+        Operation::Health,
+        Operation::Repositories,
+        Operation::Projects,
     ];
 
     /// Why the configured credentials can't be used, when they can't.
@@ -226,6 +236,50 @@ impl Bitbucket {
         parameters: impl Serialize,
     ) -> Result<PendingRequest> {
         Ok(self.request(method, path).await?.url_parameters(parameters))
+    }
+
+    /// A request to API 1.0, which is beside 2.0 and has the workspace's groups.
+    async fn legacy(
+        &self,
+        method: Method,
+        path: &str,
+        parameters: &[(&str, &str)],
+    ) -> Result<PendingRequest> {
+        let base = self.url.strip_suffix("/2.0").unwrap_or(&self.url);
+        Ok(self
+            .request(method, &format!("{base}/1.0{path}"))
+            .await?
+            .url_parameters(parameters.to_vec()))
+    }
+
+    /// The group's members, as API 1.0 answers: all of them at once.
+    async fn group_members(&self, workspace: &str, group: &str) -> Result<Vec<Value>> {
+        let request = self
+            .legacy(
+                Method::GET,
+                "/groups/{workspace}/{group}/members/",
+                &[("workspace", workspace), ("group", group)],
+            )
+            .await?;
+        http::json(NAME, request).await
+    }
+
+    /// One page of a list's `values`, and whether there's another.
+    async fn page(
+        &self,
+        path: &str,
+        workspace: &str,
+        sort: &str,
+        page: u32,
+    ) -> Result<(Vec<Value>, bool)> {
+        let request = self
+            .api(Method::GET, path, [("workspace", workspace)])
+            .await?
+            .query([("pagelen", "100"), ("sort", sort)])
+            .query([("page", page)]);
+        let found: Value = http::json(NAME, request).await?;
+        let values = found["values"].as_array().cloned().unwrap_or_default();
+        Ok((values, found["next"].is_string()))
     }
 
     /// Every page's `values`, following each page's `next`.
@@ -348,6 +402,229 @@ impl Provider for Bitbucket {
                 role: None,
             })
             .collect())
+    }
+
+    /// Bitbucket filters the workspace's members by email address for an administrator's
+    /// credentials, and for nobody else.
+    async fn find_user(&self, workspace: &str, email: &str) -> Result<Option<Member>> {
+        let email = http::email(email)?;
+        let request = self
+            .api(
+                Method::GET,
+                "/workspaces/{workspace}/members",
+                [("workspace", workspace)],
+            )
+            .await?
+            .redact_url()
+            .query([
+                ("q", format!(r#"user.email IN ("{email}")"#)),
+                ("fields", "+values.user.email".to_owned()),
+            ]);
+        let found: Value = http::json(NAME, request).await?;
+        // Checked here too, as a filter that's ignored would answer everyone...
+        Ok(found["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|membership| &membership["user"])
+            .find(|user| {
+                user["email"]
+                    .as_str()
+                    .is_some_and(|known| known.eq_ignore_ascii_case(email))
+            })
+            .map(|user| Member {
+                id: http::text(&user["uuid"]),
+                username: http::text(&user["account_id"]),
+                role: None,
+            }))
+    }
+
+    /// Reads the workspace, then one of each of what grants change: a `403` or `404` there is
+    /// something the token lacks.
+    async fn health(&self, workspace: &str) -> Result<Health> {
+        let request = self
+            .api(
+                Method::GET,
+                "/workspaces/{workspace}",
+                [("workspace", workspace)],
+            )
+            .await?;
+        let found: Value = http::json(NAME, request).await?;
+        let parameters = [("workspace", workspace)];
+        let probes = [
+            (
+                "repositories",
+                self.api(Method::GET, "/repositories/{workspace}", parameters)
+                    .await?
+                    .query([("pagelen", "1")]),
+            ),
+            (
+                "projects",
+                self.api(Method::GET, "/workspaces/{workspace}/projects", parameters)
+                    .await?
+                    .query([("pagelen", "1")]),
+            ),
+            (
+                "groups",
+                self.legacy(Method::GET, "/groups/{workspace}/", &parameters)
+                    .await?,
+            ),
+        ];
+        let mut problems = Vec::new();
+        for (what, request) in probes {
+            match http::send(NAME, request).await {
+                Ok(_) => {}
+                Err(Error::Forbidden { .. } | Error::NotFound { .. }) => {
+                    problems.push(format!("the credentials can't read the workspace's {what}"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Health {
+            account: http::text(&found["slug"]),
+            permissions: Vec::new(),
+            expires_on: None,
+            problems,
+        })
+    }
+
+    async fn repositories(
+        &self,
+        workspace: &str,
+        cursor: Option<&str>,
+    ) -> Result<Page<Repository>> {
+        let page = http::page(cursor)?;
+        let (found, more) = self
+            .page("/repositories/{workspace}", workspace, "slug", page)
+            .await?;
+        let repos = found
+            .iter()
+            .map(|repo| Repository {
+                id: http::text(&repo["uuid"]),
+                org: workspace.to_owned(),
+                name: http::text(&repo["slug"]),
+                description: http::optional(&repo["description"]),
+                private: repo["is_private"] == true,
+                archived: false,
+            })
+            .collect();
+        Ok(http::paged(repos, page, more))
+    }
+
+    async fn projects(&self, workspace: &str, cursor: Option<&str>) -> Result<Page<Project>> {
+        let page = http::page(cursor)?;
+        let (found, more) = self
+            .page("/workspaces/{workspace}/projects", workspace, "key", page)
+            .await?;
+        let projects = found
+            .iter()
+            .map(|project| Project {
+                key: http::text(&project["key"]),
+                name: http::text(&project["name"]),
+                description: http::optional(&project["description"]),
+                private: project["is_private"] == true,
+            })
+            .collect();
+        Ok(http::paged(projects, page, more))
+    }
+
+    async fn teams(&self, workspace: &str) -> Result<Vec<Team>> {
+        let request = self
+            .legacy(
+                Method::GET,
+                "/groups/{workspace}/",
+                &[("workspace", workspace)],
+            )
+            .await?;
+        let groups: Vec<Value> = http::json(NAME, request).await?;
+        Ok(groups
+            .iter()
+            .map(|group| Team {
+                id: http::text(&group["slug"]),
+                slug: http::text(&group["slug"]),
+                name: http::text(&group["name"]),
+                description: None,
+            })
+            .collect())
+    }
+
+    /// The group's members, by account ID. A group has no roles.
+    async fn team_members(&self, workspace: &str, group: &str) -> Result<Vec<Member>> {
+        Ok(self
+            .group_members(workspace, group)
+            .await?
+            .iter()
+            .map(|member| Member {
+                id: http::text(&member["account_id"]),
+                username: http::text(&member["account_id"]),
+                role: None,
+            })
+            .collect())
+    }
+
+    /// Only a member of the workspace, as anyone else would join all of it through the group, and
+    /// leaving the group wouldn't take that back. A group has no maintainers.
+    async fn add_team_member(
+        &self,
+        workspace: &str,
+        group: &str,
+        user: &str,
+        role: TeamRole,
+    ) -> Result<Receipt> {
+        if role != TeamRole::Member {
+            return Err(Error::Invalid(
+                "a Bitbucket group has members only, no maintainers".to_owned(),
+            ));
+        }
+        if !self
+            .members(workspace)
+            .await?
+            .iter()
+            .any(|member| member.username == user || member.id == user)
+        {
+            return Err(Error::Invalid(format!(
+                "`{user}` isn't a member of {workspace}: invite them in Bitbucket first"
+            )));
+        }
+        let request = self
+            .legacy(
+                Method::PUT,
+                "/groups/{workspace}/{group}/members/{user}/",
+                &[("workspace", workspace), ("group", group), ("user", user)],
+            )
+            .await?
+            .redact_url()
+            .json(json!({}));
+        match http::send(NAME, request).await {
+            Ok(response) => Ok(http::receipt(&response, None)),
+            // A member already...
+            Err(error) if error.is_status(409) => Ok(Receipt::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn remove_team_member(
+        &self,
+        workspace: &str,
+        group: &str,
+        user: &str,
+    ) -> Result<Receipt> {
+        let request = self
+            .legacy(
+                Method::DELETE,
+                "/groups/{workspace}/{group}/members/{user}/",
+                &[("workspace", workspace), ("group", group), ("user", user)],
+            )
+            .await?
+            .redact_url();
+        http::gone(http::send(NAME, request).await, async {
+            Ok(self
+                .group_members(workspace, group)
+                .await?
+                .iter()
+                .any(|member| member["account_id"] == user || member["uuid"] == user))
+        })
+        .await
     }
 
     /// The explicit user and group permissions of the repository or project.

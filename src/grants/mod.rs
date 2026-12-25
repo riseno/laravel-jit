@@ -49,6 +49,7 @@ pub(crate) async fn due(now: Timestamp) -> laravel::Result<Vec<Grant>> {
     let live = [Status::Pending, Status::Applying, Status::Active].map(Status::as_str);
     let unclear = col("status").eq(Status::Applying.as_str()) & col("attempts").gt(0);
     Ok(db::table("jit_grants")
+        // A grant with no expiry is never `<=` anything...
         .filter((col("status").is_in(live) & col("expires_at").le(now)) | unclear)
         .order_by("id")
         .get::<GrantRow>()
@@ -63,7 +64,7 @@ pub(crate) async fn due(now: Timestamp) -> laravel::Result<Vec<Grant>> {
 /// minute after the first refusal, then twice as long after each, up to an hour.
 fn is_due(grant: &Grant, now: Timestamp) -> bool {
     let unclear = grant.status == Status::Applying && grant.attempts > 0;
-    (unclear || grant.expires_at <= now)
+    (unclear || grant.ran_out(now))
         && (grant.attempts == 0
             || grant
                 .updated_at
@@ -354,10 +355,15 @@ impl Jit {
     /// gives what's asked, the grant changes nothing and ending it changes nothing either.
     /// Otherwise ending it puts back what they had, or removes theirs when they had none.
     ///
+    /// A grant lasts at most `JIT_MAX_DURATION`, a day by default: raise it for longer ones.
+    /// [`GrantRequest::forever`] asks for one with no expiry, which `JIT_ALLOW_FOREVER` has to
+    /// allow.
+    ///
     /// # Errors
     ///
     /// Fails with a `422` for a request without a target, a subject, a reason or a requester, a
-    /// team grant for a team, or an expiry in the past or past `JIT_MAX_DURATION`, and with
+    /// team grant for a team, an expiry in the past or past `JIT_MAX_DURATION`, or a `forever`
+    /// that isn't allowed or has an expiry too, and with
     /// [`Error::Unsupported`] when the provider can't grant the target. When the provider
     /// refuses to apply it, the grant is `failed` and the provider's error is returned.
     pub async fn grant(&self, mut request: GrantRequest) -> laravel::Result<Grant> {
@@ -387,17 +393,31 @@ impl Jit {
         }
 
         let now = now();
-        let expires_at = match (request.expires_at, request.duration) {
-            (Some(expires_at), _) => expires_at,
-            (None, Some(duration)) => laravel::now().checked_add(duration)?.timestamp(),
-            (None, None) => now.checked_add(*config.default_duration)?,
+        let expires_at = if request.forever {
+            if !config.allow_forever {
+                return Err(abort(
+                    422,
+                    "A grant with no expiry needs JIT_ALLOW_FOREVER, which is off.",
+                ));
+            }
+            if request.expires_at.is_some() || request.duration.is_some() {
+                return Err(abort(422, "A grant that lasts forever has no expiry."));
+            }
+            None
+        } else {
+            let expires_at = match (request.expires_at, request.duration) {
+                (Some(expires_at), _) => expires_at,
+                (None, Some(duration)) => laravel::now().checked_add(duration)?.timestamp(),
+                (None, None) => now.checked_add(*config.default_duration)?,
+            };
+            if expires_at <= now || expires_at > now.checked_add(*config.max_duration)? {
+                return Err(abort(
+                    422,
+                    "A grant expires in the future, within JIT_MAX_DURATION.",
+                ));
+            }
+            Some(expires_at)
         };
-        if expires_at <= now || expires_at > now.checked_add(*config.max_duration)? {
-            return Err(abort(
-                422,
-                "A grant expires in the future, within JIT_MAX_DURATION.",
-            ));
-        }
         let pending = self
             .approval
             .as_ref()
@@ -479,7 +499,7 @@ impl Jit {
     async fn apply_locked(&self, grant: &Grant, actor: &str) -> laravel::Result<Grant> {
         // It may have run out or been revoked while this waited for the lock...
         let grant = &self.find_or_fail(grant.id).await?;
-        if grant.status != Status::Applying || grant.expires_at <= now() {
+        if grant.status != Status::Applying || grant.ran_out(now()) {
             return Err(abort(
                 409,
                 format!("Grant {} ran out or ended before it was applied.", grant.id),
@@ -674,7 +694,7 @@ impl Jit {
     async fn withdraw(&self, grant: &Grant) -> laravel::Result<crate::Result<Ended>> {
         // A grant that has run out keeps nothing, even while it can't be ended...
         let mut others = self.overlapping(grant).await?;
-        others.retain(|other| other.status == Status::Active && other.expires_at > now());
+        others.retain(|other| other.status == Status::Active && !other.ran_out(now()));
         // A connection that can't be used counts as a refusal, so it holds up only its own
         // grants...
         Ok(async {
@@ -689,7 +709,7 @@ impl Jit {
                     receipt: None,
                 })
             };
-            if grant.preexisting {
+            if grant.preexisting && !grant.remove_prior {
                 return unchanged(grant.prior.clone(), grant.prior.clone());
             }
             let named = match named_now(&*provider, grant).await {
@@ -704,16 +724,24 @@ impl Jit {
                 }
                 Err(error) => return Err(error),
             };
-            let held = match grant.prior {
-                Some(_) => held(&*provider, &named).await?,
-                None => None,
+            let held = if grant.prior.is_some() || grant.remove_prior {
+                held(&*provider, &named).await?
+            } else {
+                None
             };
             let prior = still_prior(&*provider, grant, held.clone());
             let kept = remaining(&*provider, grant, prior.clone(), &others);
-            let covered = kept
-                .as_deref()
-                .is_some_and(|kept| covers(&*provider, &grant.target, kept, &grant.access()));
-            if covered || (kept.is_some() && kept == held) {
+            let enough = kept.as_deref().is_some_and(|kept| {
+                let covers =
+                    |held: &str, wanted: &str| covers(&*provider, &grant.target, held, wanted);
+                if grant.remove_prior {
+                    // Removing only lowers what's there, to what their other grants give...
+                    held.as_deref().is_none_or(|held| covers(kept, held))
+                } else {
+                    covers(kept, &grant.access()) || Some(kept) == held.as_deref()
+                }
+            });
+            if enough {
                 return unchanged(kept, prior);
             }
             let receipt = match &kept {
@@ -746,7 +774,7 @@ impl Jit {
             return Ok(None);
         }
         // One the host never confirmed failed, unless it has run out as well...
-        let status = if status == Status::Expired && grant.expires_at > now() {
+        let status = if status == Status::Expired && !grant.ran_out(now()) {
             Status::Failed
         } else {
             status
@@ -841,6 +869,30 @@ impl Jit {
             .collect())
     }
 
+    /// Forget what the subject had before this grant and every other live one of the same access,
+    /// so that ending them puts none of it back. Saved before the host is asked, so a later try
+    /// removes it too. Under the grant's lock.
+    async fn forget_prior(&self, grant: &Grant) -> laravel::Result<()> {
+        // A dry run gave nothing, and mustn't change what real grants put back...
+        if grant.dry_run {
+            return Ok(());
+        }
+        let forget = || {
+            Values::new()
+                .set("prior", None::<String>)
+                .set("preexisting", false)
+        };
+        let live = [Status::Applying, Status::Active];
+        if !transition(grant.id, &live, forget().set("remove_prior", true)).await? {
+            // It ended since it was read, so the others keep what they had...
+            return Ok(());
+        }
+        for other in self.overlapping(grant).await? {
+            transition(other.id, &live, forget()).await?;
+        }
+        Ok(())
+    }
+
     /// Move the expiry of a grant that needed no approval, while it's active or being applied. The
     /// new expiry is within `JIT_MAX_DURATION` of now. A grant that needed approval can't be
     /// extended, as that would skip it: request a new grant.
@@ -884,7 +936,11 @@ impl Jit {
             return Err(abort(409, format!("Grant {id} is {}.", grant.status)));
         }
         Entry::of(&grant, Action::Extended, actor)
-            .before(grant.expires_at.to_string())
+            .before(
+                grant
+                    .expires_at
+                    .map_or_else(|| "never".to_owned(), |at| at.to_string()),
+            )
             .after(expires_at.to_string())
             .record()
             .await?;
@@ -892,19 +948,44 @@ impl Jit {
     }
 
     /// End a grant early. A pending grant is withdrawn, and an active one is ended as when it
-    /// expires. One that has ended already is returned as it is.
+    /// expires, which puts back what the subject had before. One that has ended already is
+    /// returned as it is.
     ///
     /// # Errors
     ///
     /// Fails with a `404` for an unknown grant, a `423` when another change to the access takes too
     /// long, and with the provider's error when it can't end the access, which the grant keeps.
+    /// The expiry run tries a grant with an expiry again. One that lasts forever isn't tried
+    /// again, so revoke it again.
     pub async fn revoke(&self, id: i64, actor: &str) -> laravel::Result<Grant> {
+        self.end_early(id, actor, false).await
+    }
+
+    /// End a grant early, as [`revoke`](Self::revoke) does, and remove the subject's direct
+    /// access to the target rather than put back what they had before, even access the grant
+    /// didn't give. What their other active grants there give stays. If the host refuses, later
+    /// tries remove it too. A pending grant is only withdrawn, and one that has ended is returned
+    /// as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`revoke`](Self::revoke) does.
+    pub async fn revoke_and_remove(&self, id: i64, actor: &str) -> laravel::Result<Grant> {
+        self.end_early(id, actor, true).await
+    }
+
+    async fn end_early(&self, id: i64, actor: &str, remove: bool) -> laravel::Result<Grant> {
         let grant = self.find_or_fail(id).await?;
         match grant.status {
             Status::Active | Status::Applying => {
                 let ended = lock(&grant)?
                     .block(WAIT)
-                    .get(|| self.end_locked(id, Status::Revoked, actor))
+                    .get(|| async {
+                        if remove {
+                            self.forget_prior(&self.find_or_fail(id).await?).await?;
+                        }
+                        self.end_locked(id, Status::Revoked, actor).await
+                    })
                     .await?;
                 match ended {
                     Some(ended) => Ok(ended?),

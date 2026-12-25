@@ -9,8 +9,7 @@ use common::{ok, provider, request, routes, sent, status};
 use laravel::http::{Method, client};
 use laravel::testing::prelude::*;
 use laravel_jit::{
-    Bitbucket, Error, GrantRequest, Invitee, Jit, Operation, Permission, Subject, TeamRole,
-    TeamSpec,
+    Bitbucket, Error, GrantRequest, Invitee, Jit, Operation, Permission, Subject, TeamSpec,
 };
 use serde_json::Value;
 
@@ -212,7 +211,7 @@ async fn repository_and_project_permissions(_app: Application) {
 }
 
 #[laravel::test(app = common::create)]
-async fn what_api_2_0_lacks_is_unsupported_without_a_request(_app: Application) {
+async fn what_bitbucket_lacks_is_unsupported_without_a_request(_app: Application) {
     let http = client::fake();
     let bitbucket = provider("bitbucket").await;
     let spec = TeamSpec::new("Developers");
@@ -248,7 +247,6 @@ async fn what_api_2_0_lacks_is_unsupported_without_a_request(_app: Application) 
         bitbucket.cancel_invitation("acme", "1").await.map(drop),
         Operation::CancelInvitation,
     );
-    unsupported(bitbucket.teams("acme").await.map(drop), Operation::Teams);
     unsupported(
         bitbucket.create_team("acme", &spec).await.map(drop),
         Operation::CreateTeam,
@@ -263,24 +261,6 @@ async fn what_api_2_0_lacks_is_unsupported_without_a_request(_app: Application) 
     unsupported(
         bitbucket.delete_team("acme", "developers").await.map(drop),
         Operation::DeleteTeam,
-    );
-    unsupported(
-        bitbucket.team_members("acme", "developers").await.map(drop),
-        Operation::TeamMembers,
-    );
-    unsupported(
-        bitbucket
-            .add_team_member("acme", "developers", ACCOUNT, TeamRole::Member)
-            .await
-            .map(drop),
-        Operation::AddTeamMember,
-    );
-    unsupported(
-        bitbucket
-            .remove_team_member("acme", "developers", ACCOUNT)
-            .await
-            .map(drop),
-        Operation::RemoveTeamMember,
     );
     http.assert_nothing_sent();
 

@@ -484,12 +484,19 @@ async fn unknown_native_levels_are_refused_before_any_request(_app: Application)
 }
 
 #[laravel::test(app = common::create)]
-async fn gitlab_supports_every_operation(_app: Application) {
+async fn gitlab_supports_all_but_what_it_lacks(_app: Application) {
     let gitlab = provider("gitlab").await;
-    assert!(
-        Operation::ALL
-            .into_iter()
-            .all(|operation| gitlab.supports(operation))
+    let missing: Vec<_> = Operation::ALL
+        .into_iter()
+        .filter(|operation| !gitlab.supports(*operation))
+        .collect();
+    assert_eq!(
+        missing,
+        [
+            Operation::Projects,
+            Operation::InviteToTeams,
+            Operation::RepoInvitation
+        ]
     );
 }
 

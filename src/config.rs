@@ -15,6 +15,11 @@ pub struct JitConfig {
     /// The longest a grant may last from now, read in minutes from `JIT_MAX_DURATION`.
     #[env("JIT_MAX_DURATION", minutes, default = 1440)]
     pub max_duration: ExactDuration,
+    /// Whether a grant may have no expiry, as
+    /// [`GrantRequest::forever`](crate::GrantRequest::forever) asks, read from
+    /// `JIT_ALLOW_FOREVER`.
+    #[env("JIT_ALLOW_FOREVER", default = false)]
+    pub allow_forever: bool,
     /// Whether to record what grants and invitations would change without asking the providers,
     /// read from `JIT_DRY_RUN`.
     #[env("JIT_DRY_RUN", default = false)]

@@ -14,7 +14,8 @@ use laravel::notification;
 use laravel::testing::prelude::*;
 use laravel_jit::{
     Action, ApprovalRequested, AuditEntry, Grant, GrantRequest, GrantStuck, Invitee, Jit,
-    JitServiceProvider, Permission, Provider, SCHEDULER, Status, Subject, TeamRole,
+    JitServiceProvider, Operation, Permission, Provider, SCHEDULER, Status, Subject, TeamRole,
+    async_trait,
 };
 
 fn memory_app() -> Application {
@@ -444,11 +445,11 @@ async fn a_grant_can_be_extended(app: Application) {
         .await
         .unwrap();
 
-    assert_eq!(extended.expires_at, later);
+    assert_eq!(extended.expires_at, Some(later));
     let entries = jit.audit(Some(grant.id)).await.unwrap();
     let entry = entries.last().unwrap();
     assert_eq!(entry.action, Action::Extended);
-    assert_eq!(entry.before, Some(grant.expires_at.to_string()));
+    assert_eq!(entry.before, grant.expires_at.map(|at| at.to_string()));
     assert_eq!(entry.after, Some(later.to_string()));
 
     app.travel(3.hours());
@@ -548,10 +549,11 @@ async fn grants_are_checked_before_theyre_stored(app: Application) {
         .await,
         422
     );
-    // Bitbucket can't manage groups' members...
+    // A host that can't manage a team's members takes no team grant...
+    app.resolve::<Jit>().await.extend("bare", Bare);
     assert_eq!(
         refused(
-            GrantRequest::new("bitbucket", "acme")
+            GrantRequest::new("bare", "acme")
                 .team("developers")
                 .user("x")
                 .reason("r")
@@ -1387,4 +1389,18 @@ async fn every_action_is_audited_and_dispatched_with_its_details(app: Applicatio
         .map(|entry| (**entry).clone())
         .collect();
     assert_eq!(dispatched, entries);
+}
+
+/// A host that can do nothing.
+struct Bare;
+
+#[async_trait]
+impl Provider for Bare {
+    fn name(&self) -> &str {
+        "bare"
+    }
+
+    fn capabilities(&self) -> &[Operation] {
+        &[]
+    }
 }

@@ -25,6 +25,7 @@ Every provider shares this vocabulary:
 | Team | Team, by slug | Subgroup, by path within the group | Group, by slug |
 | Repository | Repository | Project, by path within the group | Repository slug, or `project:KEY` for a project's permissions |
 | User | Login | Username, or numeric user ID | Account ID, or `{UUID}` |
+| Project (a group of repositories) | | | Project, by key |
 
 Granting a permission a user or team already has isn't an error, and neither is removing access that's already gone. A host answers `404` for what the credentials can't see too, so a removal that gets one reads the list, and fails unless the access is gone from it. Lists follow every page, by the `Link` header, or GitLab's `X-Next-Page` when there's no link, on the same host and up to 1,000 pages. An answer over 10 MB fails, and so does a redirect: set the host's final URL. A `429` or `503` with `Retry-After` is retried when the wait fits in the request's minute, and a dropped connection, `502` or `504` is retried for requests that can't change anything twice. A spent rate limit fails with `Error::RateLimited` and its reset time, from GitHub's `X-RateLimit-*` or GitLab's `RateLimit-*` headers. Other refusals fail with a typed error that says what went wrong: `Error::Unauthorized` for a `401`, `Forbidden` for a `403`, `NotFound` for a `404`, `Conflict` for a `409`, `Rejected` for a `422`, and `Api` with the status for the rest, each with the provider's message. `Error::is_status(code)` matches any of them.
 
@@ -55,6 +56,8 @@ A GitHub App signs a JSON Web Token with its private key and trades it for an in
 
 A classic token needs the `admin:org` and `repo` scopes. Inviting people and removing members takes an organization owner's token.
 
+For `health`, a GitHub App's installation is read: it has to be on the organization, not suspended, with `members: write` and `administration: write`. A classic token's scopes must include `admin:org` and `repo`. A fine-grained token doesn't say what it holds, so only whether it reads the organization is checked. `find_user` finds only addresses people made public on their GitHub profile; GitHub has no other lookup.
+
 Only a member of the organization can be added to a team: `add_team_member` refuses anyone else, as GitHub would invite them to the whole organization. A user outside the organization gets an invitation to the repository rather than access, which they have once they accept it. Removing a user also withdraws the repository invitations they haven't accepted. GitHub deletes a removed collaborator's private forks of the repository, so revoking access does too.
 
 ### GitLab
@@ -67,6 +70,10 @@ GITLAB_TOKEN=                   # a group, project or personal access token
 ```
 
 The token needs the `api` scope. A group access token with the Owner role covers the group, its subgroups and its projects. A personal access token acts with its user's roles: Owner of the group for invitations and members, and Maintainer of a project for its members and for sharing it with a group.
+
+For `health`, the token needs the `api` scope and to be active, and `expires_on` is when it stops. `find_user` finds public addresses, and with an administrator's token on a self-managed GitLab private ones too. `repositories` lists a group's projects and its subgroups', `all_repositories` every project the token's user is a member of, and `all_groups` every group it sees.
+
+`add_member` gives a group or subgroup membership any level, and `grant_repo_until` a project one. GitLab removes each on its date. Without a date, a membership that has one keeps it, and a project shared with a group again keeps the share's.
 
 An email address gets an invitation, which `cancel_invitation` withdraws by the address. A user GitLab knows joins at once. A team that a project is shared with is a group's full path, such as `acme/backend`, as a bare `backend` is someone else's top-level group, and sharing a project with a group again changes its level. Deleting a subgroup schedules it for deletion after GitLab's retention period.
 
@@ -88,7 +95,9 @@ Bitbucket documents only API tokens, which replaced app passwords, for reading a
 
 `project:KEY` gives access to every repository in the project, now and later.
 
-API 2.0 has no endpoints to invite people, remove them from a workspace, or create groups and manage their members, so those operations fail with `Error::Unsupported`. A group can still be given access to a repository or a project.
+API 2.0 has no endpoints to invite people, remove them from a workspace, or create, change or delete groups, so those operations fail with `Error::Unsupported`. Groups are listed, and their members read, added and removed, through API 1.0 (`/1.0/groups/{workspace}`), which Atlassian keeps for groups; it sits beside `url`'s `/2.0`. Only a workspace member can be added, a group has no maintainers, and managing groups takes a workspace administrator's credentials.
+
+For `health`, the workspace, its repositories, its projects and its groups are each read, and what the credentials can't read is a problem. Bitbucket doesn't say which scopes a token holds, so writing isn't checked. `find_user` needs a workspace administrator's credentials: Bitbucket filters members by email address for nobody else.
 
 ### At runtime
 
@@ -118,17 +127,29 @@ What each built-in provider supports, as `Provider::capabilities()` and `jit:cap
 | `members` | `GET /orgs/{org}/members` | `GET /groups/:id/members` | `GET /workspaces/{workspace}/members` |
 | `pending_invitations` | `GET /orgs/{org}/invitations` | `GET /groups/:id/invitations` | Unsupported |
 | `cancel_invitation` | `DELETE /orgs/{org}/invitations/{id}` | `DELETE /groups/:id/invitations/:email` | Unsupported |
-| `teams` | `GET /orgs/{org}/teams` | `GET /groups/:id/subgroups` | Unsupported |
+| `teams` | `GET /orgs/{org}/teams` | `GET /groups/:id/subgroups` | `GET /1.0/groups/{workspace}/` |
 | `create_team` | `POST /orgs/{org}/teams` | `POST /groups` with `parent_id` | Unsupported |
 | `update_team` | `PATCH /orgs/{org}/teams/{team}` | `PUT /groups/:id` | Unsupported |
 | `delete_team` | `DELETE /orgs/{org}/teams/{team}` | `DELETE /groups/:id` | Unsupported |
-| `team_members` | `GET /orgs/{org}/teams/{team}/members` | `GET /groups/:id/members` | Unsupported |
-| `add_team_member` | `PUT /orgs/{org}/teams/{team}/memberships/{user}` | `POST`, or `PUT` when present, `/groups/:id/members` | Unsupported |
-| `remove_team_member` | `DELETE /orgs/{org}/teams/{team}/memberships/{user}` | `DELETE /groups/:id/members/:user_id` | Unsupported |
+| `team_members` | `GET /orgs/{org}/teams/{team}/members` | `GET /groups/:id/members` | `GET /1.0/groups/{workspace}/{group}/members/` |
+| `add_team_member` | `PUT /orgs/{org}/teams/{team}/memberships/{user}` | `POST`, or `PUT` when present, `/groups/:id/members` | `PUT /1.0/groups/{workspace}/{group}/members/{user}/` |
+| `remove_team_member` | `DELETE /orgs/{org}/teams/{team}/memberships/{user}` | `DELETE /groups/:id/members/:user_id` | `DELETE /1.0/groups/{workspace}/{group}/members/{user}/` |
 | `repo_access` | `GET /repos/{org}/{repo}/collaborators?affiliation=direct`, `GET /repos/{org}/{repo}/teams` | `GET /projects/:id/members`, the project's `shared_with_groups` | `GET …/permissions-config/users` and `/groups` |
 | `grant_repo` | `PUT /repos/{org}/{repo}/collaborators/{user}`, `PUT /orgs/{org}/teams/{team}/repos/{org}/{repo}` | `POST`, or `PUT` when present, `/projects/:id/members`, `POST /projects/:id/share` | `PUT …/permissions-config/users/{id}` or `/groups/{slug}` |
 | `revoke_repo` | `DELETE` the same, and the user's pending repository invitations | `DELETE /projects/:id/members/:user_id`, `DELETE /projects/:id/share/:group_id` | `DELETE` the same |
 | `effective_access` | `GET /repos/{org}/{repo}/collaborators/{user}/permission` | `GET /projects/:id/members/all/:user_id` | `GET /workspaces/{workspace}/permissions/repositories/{repo}` |
+| `find_user` | `GET /search/users`, then `GET /users/{login}` | `GET /users?search=`, then `GET /users/:id` | `GET /workspaces/{workspace}/members?q=user.email IN (..)` |
+| `health` | `GET /app/installations/{id}`, or `GET /user` and `GET /orgs/{org}` | `GET /personal_access_tokens/self`, `GET /user` | `GET /workspaces/{workspace}`, and one of each list |
+| `repositories` | `GET /orgs/{org}/repos` | `GET /groups/:id/projects` | `GET /repositories/{workspace}` |
+| `projects` | Unsupported | Unsupported: its projects are `repositories` | `GET /workspaces/{workspace}/projects` |
+| `all_repositories` | Unsupported | `GET /projects?membership=true` | Unsupported |
+| `all_groups` | Unsupported | `GET /groups` | Unsupported |
+| `add_member` (with a date) | Unsupported | `POST`, or `PUT` when present, `/groups/:id/members` | Unsupported |
+| `grant_repo_until` | Unsupported | As `grant_repo`, with `expires_at` | Unsupported |
+| `invite_to_teams` | `POST /orgs/{org}/invitations` with `team_ids` | Unsupported: `invite` to the subgroup | Unsupported |
+| `repo_invitation` | `GET /repos/{org}/{repo}/invitations`, then the direct collaborators | Unsupported | Unsupported |
+
+`repositories`, `projects`, `all_repositories` and `all_groups` answer a `Page` of up to 100: pass its `next` as the cursor. `repo_invitation` answers `Pending`, `Expired`, `Accepted` or `Cancelled`, the last for one withdrawn or declined.
 
 ## Permissions
 
@@ -186,8 +207,8 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 | Command | Does |
 | --- | --- |
 | `jit:invite github acme taylor@example.com --role write` | Invites someone to an organization, by email, username or ID |
-| `jit:grant github acme --repo api --user octocat --permission write --for 2h --reason "INC-4521"` | Grants access, `--team` for a team's membership, `--group` for a team's repository access, `--dry-run` to record it only |
-| `jit:revoke 12` | Ends a grant early |
+| `jit:grant github acme --repo api --user octocat --permission write --for 2h --reason "INC-4521"` | Grants access, `--team` for a team's membership, `--group` for a team's repository access, `--forever` for no expiry, `--dry-run` to record it only |
+| `jit:revoke 12` | Ends a grant early, `--remove` to take the access away rather than put back what was there |
 | `jit:expire` | Ends the grants that have run out |
 | `jit:list`, `jit:list --status expired`, `jit:list --all` | Lists the pending and active grants, or those in a status |
 | `jit:capabilities`, `jit:capabilities bitbucket` | Shows what each provider supports |
@@ -203,6 +224,7 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 | `JIT_APPROVERS` | | Who gets an email about pending grants, comma-separated |
 | `JIT_DEFAULT_DURATION` | `60` | Minutes a grant lasts when it doesn't say |
 | `JIT_MAX_DURATION` | `1440` | The most minutes from now a grant may last |
+| `JIT_ALLOW_FOREVER` | `false` | Whether `.forever()` grants, with no expiry, are allowed |
 | `JIT_DRY_RUN` | `false` | Record changes without asking the providers |
 | `JIT_ALERT_AFTER` | `3` | Refusals in a row to end a grant's access before `GrantStuck` is dispatched |
 
@@ -212,12 +234,12 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 
 | Method | Does |
 | --- | --- |
-| `calls()` | Every `Call`, in order: `provider`, `operation`, `org`, `target`, `subject`, `permission` |
+| `calls()` | Every `Call`, in order: `provider`, `operation`, `org`, `target`, `subject`, `permission`, `expires_on` |
 | `call.used(credentials)` | Whether the call went through a provider built with exactly these |
 | `assert_sent(\|call\| ..)` | Panics unless a call matches |
 | `assert_nothing_sent()` | Panics if any was made |
 
-It remembers repository access, team members, teams and invitations. `members` lists nobody.
+It remembers repository access, team members, teams and invitations. `members` lists nobody, and lists of repositories, projects and groups are empty. `find_user` finds a user whose username is the address, `health` is healthy, and `repo_invitation` is `Accepted` when the user has access, `Cancelled` when not.
 
 ## Live tests
 

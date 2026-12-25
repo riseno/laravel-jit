@@ -22,7 +22,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("prior").length(64).nullable();
             table.boolean("preexisting").default(false);
             table.boolean("dry_run").default(false);
-            table.timestamp("expires_at");
+            table.boolean("remove_prior").default(false);
+            table.timestamp("expires_at").nullable();
             table.timestamp("applied_at").nullable();
             table.timestamp("ended_at").nullable();
             table.integer("attempts").default(0);

@@ -757,7 +757,7 @@ async fn expiring_grants(host: &Host, app: &Application, team: Option<&str>) -> 
         }
         None => None,
     };
-    let Some(last) = grants.iter().map(|grant| grant.expires_at).max() else {
+    let Some(last) = grants.iter().filter_map(|grant| grant.expires_at).max() else {
         return Ok(());
     };
 
@@ -823,6 +823,7 @@ async fn extended_and_revoked(host: &Host, app: &Application) -> Result<(), Stri
     .await?;
     let later = granted
         .expires_at
+        .ok_or("the grant has no expiry")?
         .checked_add(5.minutes())
         .map_err(|error| error.to_string())?;
     jit.extend_grant(granted.id, later, "live-tests")
@@ -830,7 +831,8 @@ async fn extended_and_revoked(host: &Host, app: &Application) -> Result<(), Stri
         .map_err(|error| format!("extend_grant: {error}"))?;
     let stored = find(&jit, granted.id).await?;
     check(
-        stored.status == Status::Active && stored.expires_at.as_second() == later.as_second(),
+        stored.status == Status::Active
+            && stored.expires_at.map(|at| at.as_second()) == Some(later.as_second()),
         || format!("the extended grant is {stored:?}, not active until {later}"),
     )?;
     in_effect(host, &level).await?;

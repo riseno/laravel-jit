@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::plain;
-use crate::{Error, Receipt, Result};
+use crate::{Error, Page, Receipt, Result};
 
 /// The most a host may answer with. A page of a hundred members is well under one.
 const MAX_BODY: usize = 10 * 1024 * 1024;
@@ -192,6 +192,45 @@ fn next_in(header: &str) -> Option<String> {
     })
 }
 
+/// The page a list's cursor names: its number, so a cursor can't send the token elsewhere.
+pub(crate) fn page(cursor: Option<&str>) -> Result<u32> {
+    cursor.map_or(Ok(1), |cursor| {
+        cursor
+            .parse()
+            .ok()
+            .filter(|page| *page > 0)
+            .ok_or_else(|| Error::Invalid(format!("`{cursor}` isn't a cursor a list gave")))
+    })
+}
+
+/// A page of `items`, with the next one's cursor when there's more.
+pub(crate) fn paged<T>(items: Vec<T>, page: u32, more: bool) -> Page<T> {
+    Page {
+        items,
+        next: page
+            .checked_add(1)
+            .filter(|_| more)
+            .map(|next| next.to_string()),
+    }
+}
+
+/// An email address that can go into a search: nothing that could change what's searched for.
+pub(crate) fn email(email: &str) -> Result<&str> {
+    let plain = email.len() <= 254
+        && email
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+        && !email
+            .chars()
+            .any(|char| char.is_whitespace() || char.is_control() || matches!(char, '"' | '\\'));
+    if plain {
+        Ok(email)
+    } else {
+        // Without the address, which stays out of logs...
+        Err(Error::Invalid("that isn't an email address".to_owned()))
+    }
+}
+
 /// The receipt of a change: the provider's request ID, and the ID of what it created.
 pub(crate) fn receipt(response: &Answer, id: Option<String>) -> Receipt {
     Receipt {
@@ -215,6 +254,14 @@ pub(crate) fn text(value: &Value) -> String {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
+}
+
+/// A string that says something, or `None`.
+pub(crate) fn optional(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// A secret as `Debug` shows it: whether it's set, never what it is.

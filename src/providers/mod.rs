@@ -13,6 +13,7 @@ pub(crate) mod gitlab;
 use std::fmt;
 
 use async_trait::async_trait;
+use laravel::time::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Permission, Result, TeamRole};
@@ -234,6 +235,99 @@ pub trait Provider: Send + Sync + 'static {
         Err(self.unsupported(Operation::EffectiveAccess))
     }
 
+    /// The user with this email address, or `None` when the host doesn't show it to the
+    /// credentials: see docs/api.md for what each host does. The answer is someone whose address
+    /// the host confirms, never the nearest match of a search.
+    async fn find_user(&self, org: &str, email: &str) -> Result<Option<Member>> {
+        let _ = (org, email);
+        Err(self.unsupported(Operation::FindUser))
+    }
+
+    /// Ask the host whether the credentials work in `org`. Credentials it doesn't accept are an
+    /// error. Ones it accepts that lack something are [`Health::problems`].
+    async fn health(&self, org: &str) -> Result<Health> {
+        let _ = org;
+        Err(self.unsupported(Operation::Health))
+    }
+
+    /// A page of the organization's repositories: GitLab's projects, the group's subgroups'
+    /// included. `cursor` is `None` for the first page, then [`Page::next`].
+    async fn repositories(&self, org: &str, cursor: Option<&str>) -> Result<Page<Repository>> {
+        let _ = (org, cursor);
+        Err(self.unsupported(Operation::Repositories))
+    }
+
+    /// A page of the workspace's projects, which group its repositories on Bitbucket. A project's
+    /// permissions are those of the repository `project:KEY`.
+    async fn projects(&self, org: &str, cursor: Option<&str>) -> Result<Page<Project>> {
+        let _ = (org, cursor);
+        Err(self.unsupported(Operation::Projects))
+    }
+
+    /// A page of every repository the credentials belong to, across the account.
+    async fn all_repositories(&self, cursor: Option<&str>) -> Result<Page<Repository>> {
+        let _ = cursor;
+        Err(self.unsupported(Operation::AllRepositories))
+    }
+
+    /// A page of every group the credentials can see, across the account, subgroups too. Each
+    /// [`Team::slug`] is the group's full path, which an organization or a [`Subject::Team`] takes.
+    async fn all_groups(&self, cursor: Option<&str>) -> Result<Page<Team>> {
+        let _ = cursor;
+        Err(self.unsupported(Operation::AllGroups))
+    }
+
+    /// Make a user a direct member of the organization with a role, or change theirs, until
+    /// `expires_on` when the host ends memberships itself: a GitLab group or subgroup.
+    async fn add_member(
+        &self,
+        org: &str,
+        user: &str,
+        role: &Permission,
+        expires_on: Option<Date>,
+    ) -> Result<Receipt> {
+        let _ = (org, user, role, expires_on);
+        Err(self.unsupported(Operation::AddMember))
+    }
+
+    /// [`grant_repo`](Self::grant_repo), with the host ending the access on `expires_on`.
+    async fn grant_repo_until(
+        &self,
+        org: &str,
+        repo: &str,
+        subject: &Subject,
+        permission: &Permission,
+        expires_on: Date,
+    ) -> Result<Receipt> {
+        let _ = (org, repo, subject, permission, expires_on);
+        Err(self.unsupported(Operation::GrantRepoUntil))
+    }
+
+    /// [`invite`](Self::invite), into these teams of the organization too, by their slugs.
+    async fn invite_to_teams(
+        &self,
+        org: &str,
+        invitee: &Invitee,
+        role: &Permission,
+        teams: &[&str],
+    ) -> Result<Invitation> {
+        let _ = (org, invitee, role, teams);
+        Err(self.unsupported(Operation::InviteToTeams))
+    }
+
+    /// Where an invitation to a repository stands: `invitation` is the [`Receipt::id`] that
+    /// [`grant_repo`](Self::grant_repo) gave, and `user` who it went to.
+    async fn repo_invitation(
+        &self,
+        org: &str,
+        repo: &str,
+        invitation: &str,
+        user: &str,
+    ) -> Result<InvitationStatus> {
+        let _ = (org, repo, invitation, user);
+        Err(self.unsupported(Operation::RepoInvitation))
+    }
+
     /// [`Error::Unsupported`] for this provider.
     fn unsupported(&self, operation: Operation) -> Error {
         Error::Unsupported {
@@ -285,11 +379,21 @@ pub enum Operation {
     GrantRepo,
     RevokeRepo,
     EffectiveAccess,
+    FindUser,
+    Health,
+    Repositories,
+    Projects,
+    AllRepositories,
+    AllGroups,
+    AddMember,
+    GrantRepoUntil,
+    InviteToTeams,
+    RepoInvitation,
 }
 
 impl Operation {
     /// Every operation, in the order of the [`Provider`] methods.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 26] = [
         Self::Invite,
         Self::RemoveMember,
         Self::Members,
@@ -306,6 +410,16 @@ impl Operation {
         Self::GrantRepo,
         Self::RevokeRepo,
         Self::EffectiveAccess,
+        Self::FindUser,
+        Self::Health,
+        Self::Repositories,
+        Self::Projects,
+        Self::AllRepositories,
+        Self::AllGroups,
+        Self::AddMember,
+        Self::GrantRepoUntil,
+        Self::InviteToTeams,
+        Self::RepoInvitation,
     ];
 
     /// The name of the [`Provider`] method, as in `grant_repo`.
@@ -328,6 +442,16 @@ impl Operation {
             Self::GrantRepo => "grant_repo",
             Self::RevokeRepo => "revoke_repo",
             Self::EffectiveAccess => "effective_access",
+            Self::FindUser => "find_user",
+            Self::Health => "health",
+            Self::Repositories => "repositories",
+            Self::Projects => "projects",
+            Self::AllRepositories => "all_repositories",
+            Self::AllGroups => "all_groups",
+            Self::AddMember => "add_member",
+            Self::GrantRepoUntil => "grant_repo_until",
+            Self::InviteToTeams => "invite_to_teams",
+            Self::RepoInvitation => "repo_invitation",
         }
     }
 }
@@ -489,6 +613,86 @@ pub struct RepoAccess {
     pub id: Option<String>,
     pub subject: Subject,
     pub permission: Permission,
+}
+
+/// A page of a list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// The cursor of the next page, or `None` on the last.
+    pub next: Option<String>,
+}
+
+impl<T> Default for Page<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next: None,
+        }
+    }
+}
+
+/// A repository, as a catalog lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repository {
+    /// The provider's ID for it.
+    pub id: String,
+    /// The organization the other methods take: for a GitLab project listed across the account,
+    /// the first part of its path.
+    pub org: String,
+    /// What the other methods take within `org`.
+    pub name: String,
+    pub description: Option<String>,
+    pub private: bool,
+    /// Whether it's archived, when hosts refuse changes to who may use it.
+    pub archived: bool,
+}
+
+/// A Bitbucket project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    /// Its key, as in `project:KEY`.
+    pub key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub private: bool,
+}
+
+/// What a host said about the credentials.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    /// Who the host says they are: the account a GitHub App is installed on, a token's user, or
+    /// a Bitbucket workspace.
+    pub account: String,
+    /// What they hold, as the host names it: a GitHub App's `members:write`, or a token's scopes.
+    /// Empty when the host doesn't say.
+    pub permissions: Vec<String>,
+    /// When the token stops working, when the host says.
+    pub expires_on: Option<Date>,
+    /// What the credentials lack, or what's wrong with them.
+    pub problems: Vec<String>,
+}
+
+impl Health {
+    /// Whether nothing's wrong.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+/// Where an invitation to a repository stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationStatus {
+    /// It waits for an answer.
+    Pending,
+    /// It ran out before it was answered. Grant again to send another.
+    Expired,
+    /// The user has direct access.
+    Accepted,
+    /// It was withdrawn or declined: it's gone, and the user has no direct access.
+    Cancelled,
 }
 
 #[cfg(any(feature = "github", feature = "bitbucket"))]

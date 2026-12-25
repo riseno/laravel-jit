@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use crate::http::{self, Tokens};
 use crate::{
-    Error, Invitation, Invitee, Member, Named, Operation, Permission, Provider, Receipt,
-    RepoAccess, Result, Subject, Team, TeamRole, TeamSpec,
+    Error, Health, Invitation, InvitationStatus, Invitee, Member, Named, Operation, Page,
+    Permission, Provider, Receipt, RepoAccess, Repository, Result, Subject, Team, TeamRole,
+    TeamSpec,
 };
 
 const NAME: &str = "github";
@@ -116,7 +117,29 @@ enum Auth {
 
 impl GitHub {
     /// The operations GitHub supports: all of them.
-    pub const CAPABILITIES: &[Operation] = &Operation::ALL;
+    pub const CAPABILITIES: &[Operation] = &[
+        Operation::Invite,
+        Operation::RemoveMember,
+        Operation::Members,
+        Operation::PendingInvitations,
+        Operation::CancelInvitation,
+        Operation::Teams,
+        Operation::CreateTeam,
+        Operation::UpdateTeam,
+        Operation::DeleteTeam,
+        Operation::TeamMembers,
+        Operation::AddTeamMember,
+        Operation::RemoveTeamMember,
+        Operation::RepoAccess,
+        Operation::GrantRepo,
+        Operation::RevokeRepo,
+        Operation::EffectiveAccess,
+        Operation::FindUser,
+        Operation::Health,
+        Operation::Repositories,
+        Operation::InviteToTeams,
+        Operation::RepoInvitation,
+    ];
 
     /// Why the configured credentials can't be used, when they can't.
     pub(crate) fn check(&self) -> Result<()> {
@@ -291,6 +314,135 @@ impl GitHub {
         Ok(issued.token)
     }
 
+    async fn send_invitation(
+        &self,
+        org: &str,
+        invitee: &Invitee,
+        role: &Permission,
+        team_ids: Vec<Value>,
+    ) -> Result<Invitation> {
+        let role = match role {
+            Permission::Admin => "admin",
+            Permission::Native(role) => role,
+            _ => "direct_member",
+        };
+        let mut body = match invitee {
+            Invitee::Email(email) => json!({ "email": email, "role": role }),
+            Invitee::Id(id) => json!({
+                "invitee_id": id.parse::<i64>().map_err(|_| Error::Invalid(format!("`{id}` isn't a GitHub user ID")))?,
+                "role": role,
+            }),
+            Invitee::Username(login) => {
+                json!({ "invitee_id": self.user_id(org, login).await?, "role": role })
+            }
+        };
+        let request = self
+            .api(
+                org,
+                Method::POST,
+                "/orgs/{org}/invitations",
+                &[("org", org)],
+            )
+            .await?;
+        if !team_ids.is_empty() {
+            body["team_ids"] = Value::Array(team_ids);
+        }
+        let request = request.json(body);
+        match http::send(NAME, request).await {
+            Ok(response) => {
+                let request_id = http::request_id(&response);
+                Ok(invitation(&http::decode(NAME, &response)?, request_id))
+            }
+            Err(error) if http::already(&error) => Ok(Invitation {
+                id: None,
+                invitee: invitee.to_string(),
+                role: Some(role.to_owned()),
+                request_id: None,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn repo_invitations(&self, org: &str, repo: &str) -> Result<Vec<Value>> {
+        self.list(
+            org,
+            "/repos/{owner}/{repo}/invitations",
+            &[("owner", org), ("repo", repo)],
+            &[],
+        )
+        .await
+    }
+
+    async fn app_health(&self, org: &str, jwt: &str, installation: Option<&str>) -> Result<Health> {
+        let request = match installation {
+            Some(installation) => self
+                .request(jwt, Method::GET, "/app/installations/{installation}")
+                .url_parameters([("installation", installation)]),
+            None => self
+                .request(jwt, Method::GET, "/orgs/{org}/installation")
+                .url_parameters([("org", org)]),
+        };
+        let found: Value = http::json(NAME, request).await?;
+        let account = http::text(&found["account"]["login"]);
+        let permissions = &found["permissions"];
+        let mut problems = Vec::new();
+        if !account.eq_ignore_ascii_case(org) {
+            problems.push(format!(
+                "the installation is on `{account}`, not on `{org}`: use {org}'s installation"
+            ));
+        }
+        if !found["suspended_at"].is_null() {
+            problems.push("the installation is suspended".to_owned());
+        }
+        for needed in ["members", "administration"] {
+            if !matches!(permissions[needed].as_str(), Some("write" | "admin")) {
+                problems.push(format!("the App lacks the `{needed}: write` permission"));
+            }
+        }
+        Ok(Health {
+            account,
+            permissions: permissions
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, access)| format!("{name}:{}", http::text(access)))
+                .collect(),
+            expires_on: None,
+            problems,
+        })
+    }
+
+    /// A classic token says what its scopes are. A fine-grained one doesn't, so only whether it
+    /// sees the organization is checked.
+    async fn token_health(&self, org: &str) -> Result<Health> {
+        let user = self.api(org, Method::GET, "/user", &[]).await?;
+        let answer = http::send(NAME, user).await?;
+        let account = http::text(&http::decode::<Value>(NAME, &answer)?["login"]);
+        let scopes: Option<Vec<String>> = answer.header("x-oauth-scopes").map(|scopes| {
+            scopes
+                .split(',')
+                .map(|scope| scope.trim().to_owned())
+                .filter(|scope| !scope.is_empty())
+                .collect()
+        });
+        self.get(org, "/orgs/{org}", &[("org", org)]).await?;
+        let problems = scopes
+            .iter()
+            .flat_map(|scopes| {
+                ["admin:org", "repo"]
+                    .into_iter()
+                    .filter(|needed| !scopes.iter().any(|scope| scope == needed))
+            })
+            .map(|needed| format!("the token lacks the `{needed}` scope"))
+            .collect();
+        Ok(Health {
+            account,
+            permissions: scopes.unwrap_or_default(),
+            expires_on: None,
+            problems,
+        })
+    }
+
     async fn get(&self, org: &str, path: &str, parameters: &[(&str, &str)]) -> Result<Value> {
         http::json(NAME, self.api(org, Method::GET, path, parameters).await?).await
     }
@@ -392,7 +544,7 @@ fn team(value: &Value) -> Team {
         id: http::text(&value["id"]),
         slug: http::text(&value["slug"]),
         name: http::text(&value["name"]),
-        description: value["description"].as_str().map(str::to_owned),
+        description: http::optional(&value["description"]),
     }
 }
 
@@ -479,42 +631,114 @@ impl Provider for GitHub {
     }
 
     async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {
-        let role = match role {
-            Permission::Admin => "admin",
-            Permission::Native(role) => role,
-            _ => "direct_member",
-        };
-        let body = match invitee {
-            Invitee::Email(email) => json!({ "email": email, "role": role }),
-            Invitee::Id(id) => json!({
-                "invitee_id": id.parse::<i64>().map_err(|_| Error::Invalid(format!("`{id}` isn't a GitHub user ID")))?,
-                "role": role,
-            }),
-            Invitee::Username(login) => {
-                json!({ "invitee_id": self.user_id(org, login).await?, "role": role })
-            }
-        };
+        self.send_invitation(org, invitee, role, Vec::new()).await
+    }
+
+    async fn invite_to_teams(
+        &self,
+        org: &str,
+        invitee: &Invitee,
+        role: &Permission,
+        teams: &[&str],
+    ) -> Result<Invitation> {
+        let mut ids = Vec::with_capacity(teams.len());
+        for team in teams {
+            let found = self.look_up(org, &Named::Team((*team).to_owned())).await?;
+            ids.push(found["id"].clone());
+        }
+        self.send_invitation(org, invitee, role, ids).await
+    }
+
+    async fn repo_invitation(
+        &self,
+        org: &str,
+        repo: &str,
+        invitation: &str,
+        user: &str,
+    ) -> Result<InvitationStatus> {
+        // Listed first, so one accepted meanwhile shows as access below...
+        let invitations = self.repo_invitations(org, repo).await?;
+        if let Some(pending) = invitations
+            .iter()
+            .find(|pending| http::text(&pending["id"]) == invitation)
+        {
+            return Ok(if pending["expired"] == true {
+                InvitationStatus::Expired
+            } else {
+                InvitationStatus::Pending
+            });
+        }
+        let user = Subject::User(user.to_owned());
+        Ok(if self.still_has(org, repo, &user).await? {
+            InvitationStatus::Accepted
+        } else {
+            InvitationStatus::Cancelled
+        })
+    }
+
+    async fn repositories(&self, org: &str, cursor: Option<&str>) -> Result<Page<Repository>> {
+        let page = http::page(cursor)?;
         let request = self
-            .api(
-                org,
-                Method::POST,
-                "/orgs/{org}/invitations",
-                &[("org", org)],
-            )
+            .api(org, Method::GET, "/orgs/{org}/repos", &[("org", org)])
             .await?
-            .json(body);
-        match http::send(NAME, request).await {
-            Ok(response) => {
-                let request_id = http::request_id(&response);
-                Ok(invitation(&http::decode(NAME, &response)?, request_id))
+            .query([("per_page", "100"), ("sort", "full_name")])
+            .query([("page", page)]);
+        let answer = http::send(NAME, request).await?;
+        let repos = http::decode::<Vec<Value>>(NAME, &answer)?
+            .iter()
+            .map(|repo| Repository {
+                id: http::text(&repo["id"]),
+                org: org.to_owned(),
+                name: http::text(&repo["name"]),
+                description: http::optional(&repo["description"]),
+                private: repo["private"] == true,
+                archived: repo["archived"] == true,
+            })
+            .collect();
+        Ok(http::paged(repos, page, http::next_link(&answer).is_some()))
+    }
+
+    /// GitHub only searches the addresses people made public on their profiles, and each match's
+    /// profile is read to check it.
+    async fn find_user(&self, org: &str, email: &str) -> Result<Option<Member>> {
+        let email = http::email(email)?;
+        let request = self
+            .api(org, Method::GET, "/search/users", &[])
+            .await?
+            .redact_url()
+            .query([("q", format!(r#""{email}" in:email"#))])
+            .query([("per_page", "10")]);
+        let found: Value = http::json(NAME, request).await?;
+        for user in found["items"].as_array().into_iter().flatten() {
+            let login = http::text(&user["login"]);
+            let profile = self
+                .get(org, "/users/{login}", &[("login", &login)])
+                .await?;
+            if profile["email"]
+                .as_str()
+                .is_some_and(|public| public.eq_ignore_ascii_case(email))
+            {
+                return Ok(Some(Member {
+                    id: http::text(&profile["id"]),
+                    username: login,
+                    role: None,
+                }));
             }
-            Err(error) if http::already(&error) => Ok(Invitation {
-                id: None,
-                invitee: invitee.to_string(),
-                role: Some(role.to_owned()),
-                request_id: None,
-            }),
-            Err(error) => Err(error),
+        }
+        Ok(None)
+    }
+
+    async fn health(&self, org: &str) -> Result<Health> {
+        match &self.auth {
+            Auth::App {
+                id,
+                key,
+                installation,
+            } => {
+                self.app_health(org, &jwt(id, key)?, installation.as_deref())
+                    .await
+            }
+            _ => self.token_health(org).await,
         }
     }
 
@@ -797,14 +1021,7 @@ impl Provider for GitHub {
             }
             Subject::User(user) => user,
         };
-        let invitations: Vec<Value> = self
-            .list(
-                org,
-                "/repos/{owner}/{repo}/invitations",
-                &[("owner", org), ("repo", repo)],
-                &[],
-            )
-            .await?;
+        let invitations = self.repo_invitations(org, repo).await?;
         for invitation in invitations.iter().filter(|invitation| {
             invitation["invitee"]["login"]
                 .as_str()

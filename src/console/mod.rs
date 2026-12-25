@@ -138,6 +138,9 @@ mod grants {
         /// How long it lasts, as in `2h` or `30m`. `JIT_DEFAULT_DURATION` by default.
         #[arg(long = "for", value_parser = span)]
         duration: Option<Span>,
+        /// No expiry, until it's revoked. `JIT_ALLOW_FOREVER` has to allow it.
+        #[arg(long, conflicts_with = "duration")]
+        forever: bool,
         /// Why it's needed.
         #[arg(long)]
         reason: String,
@@ -172,17 +175,23 @@ mod grants {
             if let Some(duration) = self.duration {
                 request = request.expires_in(duration);
             }
+            if self.forever {
+                request = request.forever();
+            }
             if self.dry_run {
                 request = request.dry_run();
             }
             let grant = jit.grant(request).await?;
             let message = format!(
-                "Grant {}: {} for {} on {}, until {}",
+                "Grant {}: {} for {} on {}, {}",
                 grant.id,
                 grant.access(),
                 grant.subject,
                 grant.target,
-                grant.expires_at
+                grant.expires_at.map_or_else(
+                    || "with no expiry".to_owned(),
+                    |expires_at| format!("until {expires_at}")
+                )
             );
             match grant.status {
                 Status::Pending => console.info(format!("{message}, waits for approval.")),
@@ -205,12 +214,19 @@ mod grants {
         /// Who the audit log says revoked it.
         #[arg(long, default_value = "console")]
         actor: String,
+        /// Remove the access, rather than put back what they had before.
+        #[arg(long)]
+        remove: bool,
     }
 
     #[laravel::console::command]
     impl RevokeCommand {
         async fn handle(self, console: &mut Console, jit: Inject<Jit>) -> laravel::Result<()> {
-            let grant = jit.revoke(self.id, &self.actor).await?;
+            let grant = if self.remove {
+                jit.revoke_and_remove(self.id, &self.actor).await?
+            } else {
+                jit.revoke(self.id, &self.actor).await?
+            };
             console.success(format!("Grant {} is {}.", grant.id, grant.status));
             Ok(())
         }
@@ -332,7 +348,7 @@ mod grants {
             grant.subject.to_string(),
             grant.access(),
             grant.status.to_string(),
-            grant.expires_at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+            grant.expiry(),
             grant.requester.clone(),
         ]
     }

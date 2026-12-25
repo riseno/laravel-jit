@@ -531,12 +531,21 @@ async fn changes_that_could_happen_twice_arent_retried(_app: Application) {
 }
 
 #[laravel::test(app = common::create)]
-async fn github_supports_every_operation(_app: Application) {
+async fn github_supports_all_but_what_it_lacks(_app: Application) {
     let github = provider("github").await;
-    assert!(
-        Operation::ALL
-            .into_iter()
-            .all(|operation| github.supports(operation))
+    let missing: Vec<_> = Operation::ALL
+        .into_iter()
+        .filter(|operation| !github.supports(*operation))
+        .collect();
+    assert_eq!(
+        missing,
+        [
+            Operation::Projects,
+            Operation::AllRepositories,
+            Operation::AllGroups,
+            Operation::AddMember,
+            Operation::GrantRepoUntil
+        ]
     );
 }
 

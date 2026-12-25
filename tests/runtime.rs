@@ -9,7 +9,7 @@ use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_jit::{
     BitbucketConfig, Credentials, Error, GitHubConfig, GitLabConfig, GrantRequest, Jit,
-    JitServiceProvider, Operation, Permission, Status, Subject,
+    JitServiceProvider, Operation, Permission, Status, Subject, TeamSpec,
 };
 use std::sync::Arc;
 
@@ -220,7 +220,9 @@ async fn the_fake_answers_built_providers_and_grants_without_requests(app: Appli
         .build(BitbucketConfig::api_token("a@example.com", "bb"))
         .unwrap();
     assert!(matches!(
-        bitbucket.teams("acme").await,
+        bitbucket
+            .create_team("acme", &TeamSpec::new("developers"))
+            .await,
         Err(Error::Unsupported { .. })
     ));
     http.assert_nothing_sent();

@@ -125,6 +125,8 @@ pub struct GrantRequest {
     pub expires_at: Option<Timestamp>,
     /// How long from now, when `expires_at` isn't given. `JIT_DEFAULT_DURATION` without either.
     pub duration: Option<Span>,
+    /// No expiry, as [`forever`](Self::forever) says.
+    pub forever: bool,
     pub reason: String,
     pub requester: String,
     /// Record what would change without asking the provider. `JIT_DRY_RUN` makes every grant one.
@@ -144,6 +146,7 @@ impl GrantRequest {
             permission: Permission::Read,
             expires_at: None,
             duration: None,
+            forever: false,
             reason: String::new(),
             requester: String::new(),
             dry_run: false,
@@ -206,6 +209,16 @@ impl GrantRequest {
         self
     }
 
+    /// No expiry: the access stays until the grant is revoked. Only with `JIT_ALLOW_FOREVER`,
+    /// which is off by default, and never with [`expires_at`](Self::expires_at) or
+    /// [`expires_in`](Self::expires_in). An approval rule sees it as
+    /// [`forever`](field@Self::forever).
+    #[must_use]
+    pub fn forever(mut self) -> Self {
+        self.forever = true;
+        self
+    }
+
     /// Why the access is needed. Required.
     #[must_use]
     pub fn reason(mut self, reason: impl Into<String>) -> Self {
@@ -257,7 +270,11 @@ pub struct Grant {
     /// and ending it leave the provider alone.
     pub preexisting: bool,
     pub dry_run: bool,
-    pub expires_at: Timestamp,
+    /// Whether ending it removes the subject's access rather than putting back what they had, as
+    /// [`Jit::revoke_and_remove`](crate::Jit::revoke_and_remove) asked.
+    pub remove_prior: bool,
+    /// When it runs out, or `None` for a grant that lasts until it's revoked.
+    pub expires_at: Option<Timestamp>,
     /// When it was applied, or while it's `applying`, when the provider was asked to: from then on
     /// there may be access to end.
     pub applied_at: Option<Timestamp>,
@@ -270,6 +287,19 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// Whether it has run out by `now`. One with no expiry never does.
+    pub(crate) fn ran_out(&self, now: Timestamp) -> bool {
+        self.expires_at.is_some_and(|expires_at| expires_at <= now)
+    }
+
+    /// When it runs out, as people read it.
+    pub(crate) fn expiry(&self) -> String {
+        self.expires_at.map_or_else(
+            || "never".to_owned(),
+            |expires_at| expires_at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+        )
+    }
+
     /// What the grant gives, as the provider names it: a permission, or a team role.
     #[must_use]
     pub fn access(&self) -> String {
@@ -301,7 +331,8 @@ pub(crate) struct GrantRow {
     prior: Option<String>,
     preexisting: bool,
     dry_run: bool,
-    expires_at: Timestamp,
+    remove_prior: bool,
+    expires_at: Option<Timestamp>,
     applied_at: Option<Timestamp>,
     ended_at: Option<Timestamp>,
     attempts: i64,
@@ -336,6 +367,7 @@ impl From<GrantRow> for Grant {
             prior: row.prior,
             preexisting: row.preexisting,
             dry_run: row.dry_run,
+            remove_prior: row.remove_prior,
             expires_at: row.expires_at,
             applied_at: row.applied_at,
             ended_at: row.ended_at,

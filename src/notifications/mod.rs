@@ -35,14 +35,17 @@ impl ApprovalRequested {
                 grant.target
             ))
             .text(format!(
-                "{} asks for {} on {} in {} ({}), for {}, until {}.\n\nReason: {}\n\nGrant {} waits for an approver.\n",
+                "{} asks for {} on {} in {} ({}), for {}, {}.\n\nReason: {}\n\nGrant {} waits for an approver.\n",
                 grant.requester,
                 grant.access(),
                 grant.target,
                 grant.org,
                 grant.provider,
                 grant.subject,
-                grant.expires_at,
+                grant.expires_at.map_or_else(
+                    || "with no expiry".to_owned(),
+                    |expires_at| format!("until {expires_at}")
+                ),
                 grant.reason,
                 grant.id,
             ))

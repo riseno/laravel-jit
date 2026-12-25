@@ -47,7 +47,7 @@ impl Jit {
         if grant.status != Status::Pending {
             return Err(not_pending(&grant));
         }
-        if grant.expires_at <= now() {
+        if grant.ran_out(now()) {
             return Err(abort(
                 409,
                 format!("Grant {id} ran out while it waited for approval."),

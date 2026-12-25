@@ -156,3 +156,32 @@ async fn the_scheduler_runs_expiry_every_minute(app: Application) {
         .unwrap_or_else(|| panic!("no jit:expire task in {tasks:?}"));
     assert_eq!(task["expression"], "* * * * *");
 }
+
+fn forever_app() -> Application {
+    common::with_memory(&Memory::default())
+        .with_envs([("JIT_ALLOW_FOREVER", "true")])
+        .create()
+}
+
+#[laravel::test(app = forever_app)]
+async fn a_grant_forever_is_listed_and_removed(app: Application) {
+    let forever = GRANT.replace("--for 2h", "--forever");
+    app.command(&format!("{forever} --for 2h"))
+        .await
+        .assert_failed();
+    app.command(&forever)
+        .await
+        .assert_successful()
+        .assert_error_output_contains("with no expiry");
+    app.command("jit:list")
+        .await
+        .assert_successful()
+        .assert_output_contains("never");
+
+    let jit = app.resolve::<Jit>().await;
+    let grant = jit.grants(&[Status::Active]).await.unwrap().pop().unwrap();
+    app.command(&format!("jit:revoke {} --remove", grant.id))
+        .await
+        .assert_successful();
+    assert!(jit.find(grant.id).await.unwrap().unwrap().remove_prior);
+}

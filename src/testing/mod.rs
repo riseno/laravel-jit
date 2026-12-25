@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
+use laravel::time::civil::Date;
 
 use crate::{
-    Invitation, Invitee, Member, Operation, Permission, Provider, Receipt, RepoAccess, Result,
-    Subject, Team, TeamRole, TeamSpec,
+    Health, Invitation, InvitationStatus, Invitee, Member, Operation, Page, Permission, Project,
+    Provider, Receipt, RepoAccess, Repository, Result, Subject, Team, TeamRole, TeamSpec,
 };
 
 /// A provider call the fake answered.
@@ -16,6 +17,7 @@ pub struct Call {
     /// The provider's name, as in `github`.
     pub provider: String,
     pub operation: Operation,
+    /// The organization, empty for a call across the account.
     pub org: String,
     /// The repository, team or invitation the call named.
     pub target: Option<String>,
@@ -23,6 +25,8 @@ pub struct Call {
     pub subject: Option<String>,
     /// The permission or role it gave.
     pub permission: Option<Permission>,
+    /// When the host was told to end the access.
+    pub expires_on: Option<Date>,
     /// The fingerprint of the runtime credentials, or `None` for a registered provider.
     credentials: Option<[u8; 32]>,
 }
@@ -66,7 +70,10 @@ struct State {
 
 /// Git hosts in memory, which answer in place of the real ones and record each call. They support
 /// what the real providers do, so an unsupported operation still fails. Grants, teams and
-/// invitations are remembered. An organization has no members of its own.
+/// invitations are remembered. An organization has no members of its own, and lists of
+/// repositories, projects and groups are empty. Every email address is a user's, whose username
+/// is the address, the credentials are healthy, and a repository invitation is accepted when the
+/// user has access, and cancelled when not.
 ///
 /// ```no_run
 /// # #[cfg(feature = "gitlab")]
@@ -149,6 +156,7 @@ impl Fake {
             target: None,
             subject: None,
             permission: None,
+            expires_on: None,
             credentials: self.credentials,
         }
     }
@@ -169,6 +177,48 @@ impl Fake {
 
     fn key(&self, org: &str, name: &str) -> Key {
         (self.name().to_owned(), org.to_owned(), name.to_owned())
+    }
+
+    fn give_repo(
+        &self,
+        call: Call,
+        repo: &str,
+        subject: &Subject,
+        permission: &Permission,
+    ) -> Result<Receipt> {
+        let call = call.target(repo).subject(subject.name());
+        let org = call.org.clone();
+        let mut state = self.record(call.permission(permission.clone()))?;
+        let access = state.repos.entry(self.key(&org, repo)).or_default();
+        access.retain(|access| !access.subject.is(subject));
+        access.push(RepoAccess {
+            id: None,
+            subject: subject.clone(),
+            permission: permission.clone(),
+        });
+        Ok(Receipt::default())
+    }
+
+    fn send_invitation(
+        &self,
+        call: Call,
+        invitee: &Invitee,
+        role: &Permission,
+    ) -> Result<Invitation> {
+        let org = call.org.clone();
+        let mut state = self.record(call.subject(invitee).permission(role.clone()))?;
+        let invitation = Invitation {
+            id: Some(invitee.to_string()),
+            invitee: invitee.to_string(),
+            role: Some(role.to_string()),
+            request_id: None,
+        };
+        state
+            .invitations
+            .entry(self.org(&org))
+            .or_default()
+            .push(invitation.clone());
+        Ok(invitation)
     }
 }
 
@@ -195,17 +245,18 @@ impl Provider for Fake {
     }
 
     async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {
-        let call = self.call(Operation::Invite, org);
-        let mut state = self.record(call.subject(invitee).permission(role.clone()))?;
-        let invitations = state.invitations.entry(self.org(org)).or_default();
-        let invitation = Invitation {
-            id: Some(invitee.to_string()),
-            invitee: invitee.to_string(),
-            role: Some(role.to_string()),
-            request_id: None,
-        };
-        invitations.push(invitation.clone());
-        Ok(invitation)
+        self.send_invitation(self.call(Operation::Invite, org), invitee, role)
+    }
+
+    async fn invite_to_teams(
+        &self,
+        org: &str,
+        invitee: &Invitee,
+        role: &Permission,
+        teams: &[&str],
+    ) -> Result<Invitation> {
+        let call = self.call(Operation::InviteToTeams, org);
+        self.send_invitation(call.target(&teams.join(",")), invitee, role)
     }
 
     async fn remove_member(&self, org: &str, user: &str) -> Result<Receipt> {
@@ -329,16 +380,92 @@ impl Provider for Fake {
         subject: &Subject,
         permission: &Permission,
     ) -> Result<Receipt> {
-        let call = self.call(Operation::GrantRepo, org).target(repo);
-        let mut state = self.record(call.subject(subject.name()).permission(permission.clone()))?;
-        let access = state.repos.entry(self.key(org, repo)).or_default();
-        access.retain(|access| !access.subject.is(subject));
-        access.push(RepoAccess {
-            id: None,
-            subject: subject.clone(),
-            permission: permission.clone(),
-        });
+        let call = self.call(Operation::GrantRepo, org);
+        self.give_repo(call, repo, subject, permission)
+    }
+
+    async fn grant_repo_until(
+        &self,
+        org: &str,
+        repo: &str,
+        subject: &Subject,
+        permission: &Permission,
+        expires_on: Date,
+    ) -> Result<Receipt> {
+        let mut call = self.call(Operation::GrantRepoUntil, org);
+        call.expires_on = Some(expires_on);
+        self.give_repo(call, repo, subject, permission)
+    }
+
+    async fn add_member(
+        &self,
+        org: &str,
+        user: &str,
+        role: &Permission,
+        expires_on: Option<Date>,
+    ) -> Result<Receipt> {
+        let mut call = self.call(Operation::AddMember, org).subject(user);
+        call.expires_on = expires_on;
+        drop(self.record(call.permission(role.clone()))?);
         Ok(Receipt::default())
+    }
+
+    async fn find_user(&self, org: &str, email: &str) -> Result<Option<Member>> {
+        drop(self.record(self.call(Operation::FindUser, org).subject(email))?);
+        Ok(Some(Member {
+            id: email.to_owned(),
+            username: email.to_owned(),
+            role: None,
+        }))
+    }
+
+    async fn health(&self, org: &str) -> Result<Health> {
+        drop(self.record(self.call(Operation::Health, org))?);
+        Ok(Health {
+            account: org.to_owned(),
+            ..Health::default()
+        })
+    }
+
+    async fn repositories(&self, org: &str, _cursor: Option<&str>) -> Result<Page<Repository>> {
+        drop(self.record(self.call(Operation::Repositories, org))?);
+        Ok(Page::default())
+    }
+
+    async fn projects(&self, org: &str, _cursor: Option<&str>) -> Result<Page<Project>> {
+        drop(self.record(self.call(Operation::Projects, org))?);
+        Ok(Page::default())
+    }
+
+    async fn all_repositories(&self, _cursor: Option<&str>) -> Result<Page<Repository>> {
+        drop(self.record(self.call(Operation::AllRepositories, ""))?);
+        Ok(Page::default())
+    }
+
+    async fn all_groups(&self, _cursor: Option<&str>) -> Result<Page<Team>> {
+        drop(self.record(self.call(Operation::AllGroups, ""))?);
+        Ok(Page::default())
+    }
+
+    async fn repo_invitation(
+        &self,
+        org: &str,
+        repo: &str,
+        _invitation: &str,
+        user: &str,
+    ) -> Result<InvitationStatus> {
+        let call = self.call(Operation::RepoInvitation, org).target(repo);
+        let state = self.record(call.subject(user))?;
+        let user = Subject::User(user.to_owned());
+        let has = state
+            .repos
+            .get(&self.key(org, repo))
+            .is_some_and(|access| access.iter().any(|access| access.subject.is(&user)));
+        Ok(if has {
+            InvitationStatus::Accepted
+        } else {
+            InvitationStatus::Cancelled
+        })
     }
 
     async fn revoke_repo(&self, org: &str, repo: &str, subject: &Subject) -> Result<Receipt> {

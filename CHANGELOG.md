@@ -9,6 +9,12 @@ Unreleased. The first release, for `laravel-rust` 0.5.0.
 - Grants through a tenant's credentials: `GrantRequest::connection`, resolved by `JitServiceProvider::connections_using`.
 - Time-limited grants with approvals, expiry by the scheduler, reconciling, an append-only audit log, events and `jit:*` commands, with the `database` feature.
 - `Jit::fake` for applications' tests.
+- Catalogs, a page at a time: `repositories`, Bitbucket's `projects`, and GitLab's `all_repositories` and `all_groups`.
+- `find_user` by email address, `health` checks of the credentials, GitHub's `invite_to_teams` and `repo_invitation`.
+- GitLab memberships that GitLab ends: `add_member` and `grant_repo_until`.
+- Bitbucket group members, listed, added and removed through API 1.0.
+- Grants with no expiry, `GrantRequest::forever`, when `JIT_ALLOW_FOREVER` allows them. `Grant::expires_at` is an `Option`.
+- `Jit::revoke_and_remove` ends a grant by removing the access rather than putting back what was there.
 - `Jit::extend_grant` moves only a grant that needed no approval. For one that did, request a new grant, which is approved anew.
 
 One migration set: `jit_grants`, `jit_audit` and `jit_locks`.

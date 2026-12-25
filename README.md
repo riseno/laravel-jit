@@ -21,12 +21,19 @@ github.create_team("acme", &TeamSpec::new("backend")).await?;
 gitlab.grant_repo("acme", "api", &Subject::Team("acme/backend".into()), &Permission::Maintain).await?;
 gitlab.effective_access("acme", "api", "octocat").await?;
 
+// Catalogs, people and credentials
+let page = github.repositories("acme", None).await?;        // then page.next
+let user = gitlab.find_user("acme", "taylor@example.com").await?;
+let health = github.health("acme").await?;                  // health.problems
+
 // Time-limited access, ended by the scheduler
 let grant = jit.grant(GrantRequest::new("github", "acme").repo("api").user("octocat")
     .permission(Permission::Write).expires_in(2.hours())
     .reason("INC-4521").requester("taylor@example.com")).await?;
 jit.approve(grant.id, &*user, &user.email, GrantPolicy::approve).await?;
-jit.revoke(grant.id, "taylor@example.com").await?;
+jit.revoke(grant.id, "taylor@example.com").await?;       // puts back what they had
+jit.revoke_and_remove(grant.id, "taylor@example.com").await?; // or removes it
+jit.grant(request.forever()).await?;                        // JIT_ALLOW_FOREVER=true
 jit.reconcile().await?;                                     // where the hosts disagree
 jit.grant(request.connection("organization-42")).await?;    // with that tenant's credentials
 
@@ -40,6 +47,8 @@ Every method, permission, command and setting is in [docs/api.md](docs/api.md).
 - [Installation](#installation)
 - [Providers](#providers)
 - [Credentials at runtime](#credentials-at-runtime)
+- [Catalogs, people and memberships](#catalogs-people-and-memberships)
+- [Without grants](#without-grants)
 - [Just-in-time access](#just-in-time-access): [with a tenant's credentials](#grants-with-a-tenants-credentials)
 - [Writing a provider](#writing-a-provider)
 - [Testing](#testing)
@@ -144,6 +153,72 @@ pub async fn members(jit: Inject<Jit>, tenant: Tenant) -> laravel::Result<()> {
 
 A grant goes through a tenant's credentials by naming its [connection](#grants-with-a-tenants-credentials).
 
+## Catalogs, people and memberships
+
+For an application that shows what can be asked for, and keeps its own record of who has what:
+
+```rust
+use laravel::time::civil::date;
+use laravel_jit::{InvitationStatus, Invitee, Jit, Permission, Subject, TeamRole};
+
+let github = jit.provider("github")?;
+let gitlab = jit.provider("gitlab")?;
+let bitbucket = jit.provider("bitbucket")?;
+
+// A page of repositories, then the next, until `next` is `None`.
+let mut page = github.repositories("acme", None).await?;
+while let Some(cursor) = page.next.take() {
+    page = github.repositories("acme", Some(&cursor)).await?;
+}
+gitlab.all_groups(None).await?;           // every group the token sees; `all_repositories` too
+bitbucket.projects("acme", None).await?;  // and `bitbucket.repositories`
+
+// Someone whose address the host confirms, or `None`.
+let user = bitbucket.find_user("acme", "taylor@example.com").await?;
+
+// Refused credentials are an error; missing permissions are `health.problems`.
+let health = github.health("acme").await?;
+
+// GitHub: an invitation into teams, and where a repository invitation stands.
+github
+    .invite_to_teams("acme", &Invitee::Email("taylor@example.com".into()), &Permission::Write, &["backend"])
+    .await?;
+let sent = github
+    .grant_repo("acme", "api", &Subject::User("octocat".into()), &Permission::Write)
+    .await?;
+if let Some(invitation) = sent.id {
+    let status: InvitationStatus = github.repo_invitation("acme", "api", &invitation, "octocat").await?;
+}
+
+// GitLab ends these memberships itself, on the date.
+gitlab.add_member("acme/backend", "octocat", &Permission::Read, Some(date(2027, 1, 31))).await?;
+gitlab
+    .grant_repo_until("acme", "api", &Subject::User("octocat".into()), &Permission::Write, date(2027, 1, 31))
+    .await?;
+
+// Bitbucket groups.
+bitbucket.add_team_member("acme", "developers", "557058:abc", TeamRole::Member).await?;
+bitbucket.remove_team_member("acme", "developers", "557058:abc").await?;
+```
+
+Which host can do what, and who each finds by email, is in [docs/api.md](docs/api.md#capabilities). `Jit::fake` answers all of these.
+
+## Without grants
+
+An application with its own record of who has what, and its own scheduler, can use the providers alone. Leave out the `database` feature and there are no `jit_*` tables, migrations or scheduled task:
+
+```toml
+laravel-jit = { version = "0.1", default-features = false, features = ["github", "gitlab", "bitbucket"] }
+```
+
+`Jit::provider`, `Jit::build` and `Jit::fake` work as above. With the feature on, calling a provider still stores nothing and schedules nothing: only `Jit::grant` does. What grants do is then yours to do:
+
+- Read `repo_access` or `team_members` before you give access, if ending it should put something back.
+- End access with `revoke_repo` or `remove_team_member`, and try again when the host refuses. Removing what's already gone isn't an error.
+- Keep two changes to one person's access apart, and remember that names can change hands: `identify` gives the host's lasting ID, and `current_name` what it's called now.
+- Check `Receipt::id`: a GitHub user outside the organization has an invitation, not access, until they accept it.
+- Record your own audit trail. Only `Jit::invite` writes one.
+
 ## Just-in-time access
 
 ### Granting
@@ -171,7 +246,15 @@ pub async fn hotfix(jit: Inject<Jit>) -> laravel::Result<Grant> {
 
 The permission is a shared one, or the host's own name for one of its levels. A native name for a shared level, such as GitLab's `owner` or `50`, is kept as the shared one, here `Admin`, so approval rules see what it gives.
 
-Use `.team("oncall")` instead of `.repo(..)` for team membership, `.subject(Subject::Team(..))` to give a team access to a repository, and `.expires_at(timestamp)` for a fixed expiry. Without either, a grant lasts `JIT_DEFAULT_DURATION`. It must end within `JIT_MAX_DURATION`, and needs a reason and a requester.
+Use `.team("oncall")` instead of `.repo(..)` for team membership, `.subject(Subject::Team(..))` to give a team access to a repository, and `.expires_at(timestamp)` for a fixed expiry. Without `expires_at` or `expires_in`, a grant lasts `JIT_DEFAULT_DURATION`. It must end within `JIT_MAX_DURATION`, and needs a reason and a requester. On a Bitbucket group, only a `Member` grant works.
+
+For grants of several days, raise `JIT_MAX_DURATION`, as in `10080` for a week. For access with no expiry, ask with `.forever()` and allow it with `JIT_ALLOW_FOREVER=true`, which is off by default:
+
+```rust
+jit.grant(request.forever()).await?;   // or `jit:grant .. --forever`
+```
+
+It stays until it's revoked, and `Grant::expires_at` is `None`. The scheduler never ends it, and doesn't retry a revoke the host refused: revoke it again. An approval rule sees `request.forever`.
 
 Before applying a grant, the crate reads the subject's direct access to the target. When they already have what the grant gives, nothing changes, and nothing changes when it ends either. Otherwise the grant records what they had, and ending it puts that back, or removes their access when they had none. Access through the organization, a parent team or another team isn't touched. If someone lowered or took away what the subject had while the grant ran, ending it doesn't give that back.
 
@@ -304,7 +387,7 @@ Running it twice, even at once on two servers, ends nothing twice. Each connecti
 
 A grant is `applying` while the host is asked. When the host's answer is lost, the access is taken back at once and the grant is `failed`, or if that doesn't work either, the next runs try. When the server stops halfway, the grant ends when it runs out, or when you revoke it.
 
-`Jit::extend_grant(id, expires_at, actor)` moves an active grant's expiry, within `JIT_MAX_DURATION` of now. A grant that needed approval can't be extended, pending or approved, as that would skip the approval: request a new grant. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is. Neither asks a policy, so authorize whoever calls them in your application.
+`Jit::extend_grant(id, expires_at, actor)` moves an active grant's expiry, within `JIT_MAX_DURATION` of now. A grant that needed approval can't be extended, pending or approved, as that would skip the approval: request a new grant. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is. It puts back what the subject had before. `Jit::revoke_and_remove(id, actor)`, or `jit:revoke 12 --remove`, takes their direct access to the target away instead, even what they had before the grant. What their other active grants there give stays, and ending those puts nothing back either. None of the three asks a policy, so authorize whoever calls them in your application.
 
 ### Dry runs
 
@@ -492,7 +575,8 @@ cargo run --example jit-demo -- jit:capabilities
 
 ## What isn't supported yet
 
-- Bitbucket Cloud invitations, removing workspace members, and creating, changing or deleting groups and their members: API 2.0 has none of these.
+- Bitbucket Cloud invitations, removing workspace members, and creating, changing or deleting groups: API 2.0 has none of these. Groups' members are changed through API 1.0.
+- Listing GitHub's failed organization invitations, and its custom repository roles or fine-grained permissions.
 - Bitbucket Data Center and Server, and GitHub's GraphQL API.
 - Grants of organization membership or organization roles. Invitations aren't time-limited.
 - Approval endpoints: approving and denying are methods your application's routes call, with its own users and policy.
