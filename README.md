@@ -26,6 +26,12 @@ let page = github.repositories("acme", None).await?;        // then page.next
 let user = gitlab.find_user("acme", "taylor@example.com").await?;
 let health = github.health("acme").await?;                  // health.problems
 let roles = github.custom_roles("acme").await?;             // grant one with role.permission
+let project = gitlab.find_repository("42").await?;          // by its ID, on GitLab
+
+// Direct changes: check they don't lower anyone, and see whether they changed anything
+github.check_not_lowering(&held, &Permission::Write)?;
+let receipt = github.revoke_repo("acme", "api", &Subject::User("octocat".into())).await?;
+receipt.already;                                            // they had no access to take
 
 // Time-limited access, ended by the scheduler
 let grant = jit.grant(GrantRequest::new("github", "acme").repo("api").user("octocat")
@@ -145,7 +151,7 @@ pub async fn members(jit: Inject<Jit>, tenant: Tenant) -> laravel::Result<()> {
 ```
 
 - A provider is kept for its credentials, by a SHA-256 of them and never the secret itself, so an installation token is issued once and reused. Tenants never share one.
-- `jit.forget(..)` drops it, as when a tenant rotates or removes a credential.
+- **Call `jit.forget(..)` when a tenant disconnects, or rotates or replaces a credential**, with the credential as it was, so before you delete it. Nothing else takes their token out of memory while the process runs. It drops it from the process that calls it only, so call it in each process that built one, such as a server and a queue worker, or restart them. `Jit::fake` records it, for `fake.assert_forgotten(..)`.
 - Runtime credentials never fall back to the environment's. Incomplete ones fail at `build`.
 - A private key passed here must be the PEM. A file path is read only from `GITHUB_APP_PRIVATE_KEY`.
 - The `Debug` output of each config shows `[redacted]` for every secret.
@@ -175,8 +181,13 @@ while let Some(cursor) = page.next.take() {
 gitlab.all_groups(None).await?;           // every group the token sees; `all_repositories` too
 bitbucket.projects("acme", None).await?;  // and `bitbucket.repositories`
 
-// Someone whose address the host confirms, or `None`.
+// Someone whose address the host confirms, or `None`. Their `name` is what to show.
 let user = bitbucket.find_user("acme", "taylor@example.com").await?;
+
+// GitLab: a project by its `Repository::id`, in one request.
+if let Some(project) = gitlab.find_repository("42").await? {
+    gitlab.repo_access(&project.org, &project.name).await?;
+}
 
 // Refused credentials are an error; missing permissions are `health.problems`.
 let health = github.health("acme").await?;
@@ -221,7 +232,12 @@ github.failed_invitations("acme").await?;
 for role in gitlab.custom_roles("acme").await? {
     println!("{}: {}", role.name, role.permission);   // Reviewer: developer:7
 }
-gitlab.role_permissions("acme").await?;              // what a custom role can hold
+// What a custom role can hold. GitHub has two lists, and when one can't be read, the other is
+// still there: `failed` says which.
+let permissions = gitlab.role_permissions("acme").await?;
+if let Some(failed) = permissions.failed {
+    println!("organization: {}, {}", failed.organization, failed.error);
+}
 
 // GitLab: the old token stops working at once, so store the new one first. One server at a time,
 // as rotating the old one again has GitLab revoke the new one too.
@@ -233,6 +249,10 @@ cache::store("jit")?.lock("rotate:organization-42", 3.minutes()).get(async || {
     Ok(())
 }).await?;
 ```
+
+Each change answers a `Receipt`, whose `already` says nothing changed: a permission they had, or access that was gone. To know that, a provider reads what's there first where the host's answer doesn't say, so you don't have to.
+
+On GitLab, `find_user` can't find a private address unless the token is a self-managed administrator's, so someone who accepted an invitation may not be found by email. A group's owner on gitlab.com sees their enterprise users' addresses, which `find_user` searches when `org` names the group. Otherwise, ask for their username.
 
 Withdrawing an invitation doesn't remove someone who accepted it, and a known user or address may join at once: `remove_member` and `revoke_repo` remove them. `find_user` tells whoever sees its answer that an address has an account, so keep it behind your own authorization and a rate limit.
 
@@ -250,7 +270,7 @@ laravel-jit = { version = "0.1", default-features = false, features = ["github",
 
 - Authorize the call. No approval rule, `JIT_MAX_DURATION` or `JIT_DRY_RUN` applies to it: a provider always asks the host.
 - Pass a permission that came as text through `provider.parse_permission(..)` before you check it, so GitLab's `owner` or `50` is `Admin`. A custom role stays `Native`, and `custom_roles` says what it holds.
-- `grant_repo` and `add_member` replace what someone has, so they can lower it too: `covers` compares the two.
+- `grant_repo` and `add_member` replace what someone has, so they can lower it too: `provider.check_not_lowering(&held, &wanted)?` refuses that, with what `effective_access` or `repo_access` says they hold.
 - An `Error::Http`, or an `Error::Api` with a `5xx`, may come after the host made the change. Look, or take it back.
 - Read `repo_access` or `team_members` before you give access, if ending it should put something back.
 - End access with `revoke_repo` or `remove_team_member`, and try again when the host refuses. Removing what's already gone isn't an error.
@@ -510,6 +530,7 @@ impl Provider for Gitea {
             .map(|member| Member {
                 id: member["id"].to_string(),
                 username: member["login"].as_str().unwrap_or_default().to_owned(),
+                name: None,
                 role: None,
             })
             .collect())
@@ -621,6 +642,7 @@ cargo run --example jit-demo -- jit:capabilities
 - Bitbucket Cloud invitations, removing workspace members, and creating, changing or deleting groups: API 2.0 has none of these. Groups' members are changed through API 1.0.
 - Creating or changing custom roles, and rotating GitHub or Bitbucket tokens, which have no API for it.
 - Bitbucket Data Center and Server, and GitHub's GraphQL API.
+- Grants with a Bitbucket workspace access token. Bitbucket's documentation says access tokens can't read or change permissions, and it's untested against the live API: use an API token.
 - Grants of organization membership or organization roles. Invitations aren't time-limited.
 - Approval endpoints: approving and denying are methods your application's routes call, with its own users and policy.
 - GitHub reports a collaborator's highest role from every source, so a collaborator who also has access through a team has that team's role recorded as their prior direct role, and it's what's put back.

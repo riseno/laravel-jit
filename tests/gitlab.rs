@@ -429,6 +429,7 @@ async fn a_member_who_exists_already_is_updated(_app: Application) {
         sent(&http),
         [
             "POST /api/v4/projects/acme%2Fapi/members",
+            "GET /api/v4/projects/acme%2Fapi/members/12",
             "PUT /api/v4/projects/acme%2Fapi/members/12",
         ]
     );

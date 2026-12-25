@@ -43,9 +43,9 @@ pub use error::{Error, Result};
 pub use manager::{Jit, provider};
 pub use models::permission::{Permission, TeamRole};
 pub use providers::{
-    CustomRole, Health, Invitation, InvitationStatus, Invitee, Member, Named, Operation, Page,
-    Project, Provider, Receipt, RepoAccess, Repository, RolePermission, RotatedToken, Subject,
-    Team, TeamSpec,
+    CustomRole, FailedList, Health, Invitation, InvitationStatus, Invitee, Member, Named,
+    Operation, Page, Project, Provider, Receipt, RepoAccess, Repository, RolePermission,
+    RolePermissions, RotatedToken, Subject, Team, TeamSpec,
 };
 pub use service_provider::JitServiceProvider;
 

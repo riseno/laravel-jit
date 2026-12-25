@@ -253,6 +253,15 @@ pub(crate) fn receipt(response: &Answer, id: Option<String>) -> Receipt {
     Receipt {
         request_id: request_id(response),
         id,
+        already: false,
+    }
+}
+
+/// The receipt of a change that was so already.
+pub(crate) fn unchanged() -> Receipt {
+    Receipt {
+        already: true,
+        ..Receipt::default()
     }
 }
 
@@ -314,7 +323,7 @@ pub(crate) async fn gone(
             if left.await? {
                 Err(error)
             } else {
-                Ok(Receipt::default())
+                Ok(unchanged())
             }
         }
         Err(error) => Err(error),
@@ -360,14 +369,21 @@ fn failure(provider: &str, error: client::Error, secret: Option<&str>) -> Error 
     let exhausted = ["x-ratelimit-remaining", "ratelimit-remaining"]
         .iter()
         .any(|name| response.header(name) == Some("0"));
-    if status == 429 || (status == 403 && (exhausted || response.header("retry-after").is_some())) {
+    let mut message = message(response);
+    // GitHub's secondary rate limit can be a `403` that only its message tells from a refusal...
+    let secondary = provider == "github" && {
+        let message = message.to_ascii_lowercase();
+        message.contains("rate limit") || message.contains("abuse detection")
+    };
+    if status == 429
+        || (status == 403 && (exhausted || secondary || response.header("retry-after").is_some()))
+    {
         return Error::RateLimited {
             provider: provider.to_owned(),
-            reset_at: reset_at(response),
+            reset_at: reset_at(provider, response, exhausted),
         };
     }
 
-    let mut message = message(response);
     if let Some(secret) = secret {
         // A host, or a proxy in front of it, may repeat the request's headers...
         message = message.replace(secret, "[redacted]");
@@ -387,14 +403,18 @@ fn failure(provider: &str, error: client::Error, secret: Option<&str>) -> Error 
     }
 }
 
-/// When a rate limit resets: GitHub's `X-RateLimit-Reset` or GitLab's `RateLimit-Reset`, in Unix
-/// seconds, or `Retry-After` seconds from now.
-fn reset_at(response: &client::Response) -> Option<Timestamp> {
+/// When a rate limit lets the next request through: GitHub's `X-RateLimit-Reset` or GitLab's
+/// `RateLimit-Reset`, in Unix seconds, or `Retry-After` seconds from now. GitHub sends its reset
+/// with every answer, so with requests left it's a secondary limit, which `Retry-After` or else a
+/// minute ends.
+fn reset_at(provider: &str, response: &client::Response, exhausted: bool) -> Option<Timestamp> {
     let header = |name| response.header(name)?.trim().parse::<i64>().ok();
-    if let Some(second) = header("x-ratelimit-reset").or_else(|| header("ratelimit-reset")) {
+    let secondary = provider == "github" && !exhausted;
+    let reset = header("x-ratelimit-reset").or_else(|| header("ratelimit-reset"));
+    if let Some(second) = reset.filter(|_| !secondary) {
         return Timestamp::from_second(second).ok();
     }
-    let seconds = header("retry-after")?;
+    let seconds = header("retry-after").or(secondary.then_some(60))?;
     laravel::now()
         .timestamp()
         .checked_add(seconds.seconds())

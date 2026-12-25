@@ -294,6 +294,11 @@ fn github(
                         return missing();
                     };
                     let key = (Place::Team(id), Who::User(user));
+                    if method == "GET" {
+                        return state.access.get(&key).map_or_else(missing, |role| {
+                            ok(json!({ "state": "active", "role": role }))
+                        });
+                    }
                     if method == "DELETE" {
                         return state
                             .access

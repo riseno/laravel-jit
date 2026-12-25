@@ -8,7 +8,7 @@ use laravel::time::civil::Date;
 
 use crate::{
     CustomRole, Health, Invitation, InvitationStatus, Invitee, Member, Operation, Page, Permission,
-    Project, Provider, Receipt, RepoAccess, Repository, Result, RolePermission, RotatedToken,
+    Project, Provider, Receipt, RepoAccess, Repository, Result, RolePermissions, RotatedToken,
     Subject, Team, TeamRole, TeamSpec,
 };
 
@@ -68,14 +68,17 @@ struct State {
     teams: HashMap<(String, String), Vec<Team>>,
     invitations: HashMap<(String, String), Vec<Invitation>>,
     repo_invitations: HashMap<Key, Vec<Invitation>>,
+    /// The fingerprints of the credentials `Jit::forget` was called with.
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    forgotten: Vec<[u8; 32]>,
 }
 
 /// Git hosts in memory, which answer in place of the real ones and record each call. They support
 /// what the real providers do, so an unsupported operation still fails. Grants, teams and
 /// invitations are remembered. An organization has no members of its own, and lists of
 /// repositories, projects and groups are empty. Every email address is a user's, whose username
-/// is the address, no invitation has failed, there are no custom roles, a rotated token is
-/// `fake-token`, the credentials are healthy, and a repository invitation is accepted when the
+/// is the address, no repository is found by its ID, no invitation has failed, there are no
+/// custom roles, a rotated token is `fake-token`, the credentials are healthy, and a repository invitation is accepted when the
 /// user has access, and cancelled when not.
 ///
 /// ```no_run
@@ -126,6 +129,39 @@ impl JitFake {
         assert!(calls.is_empty(), "calls were made: {calls:#?}");
     }
 
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    pub(crate) fn forgot(&self, fingerprint: [u8; 32]) {
+        self.state().forgotten.push(fingerprint);
+    }
+
+    /// Assert that [`Jit::forget`](crate::Jit::forget) was called with these credentials, as an
+    /// application must when a tenant disconnects:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "gitlab")]
+    /// # fn example(jit: &laravel_jit::Jit) {
+    /// use laravel_jit::GitLabConfig;
+    ///
+    /// let fake = jit.fake();
+    /// // The application disconnects the tenant...
+    /// fake.assert_forgotten(GitLabConfig::token("tenant-a"));
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// When it wasn't.
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    #[track_caller]
+    pub fn assert_forgotten(&self, credentials: impl Into<crate::Credentials>) {
+        assert!(
+            self.state()
+                .forgotten
+                .contains(&credentials.into().fingerprint()),
+            "these credentials weren't forgotten"
+        );
+    }
+
     pub(crate) fn stand_in(
         &self,
         real: Arc<dyn Provider>,
@@ -151,6 +187,20 @@ fn invitation(invitee: &Invitee, role: &Permission) -> Invitation {
         failed_reason: None,
         request_id: None,
     }
+}
+
+fn receipt(already: bool) -> Receipt {
+    Receipt {
+        already,
+        ..Receipt::default()
+    }
+}
+
+/// Remove what matches, and say whether anything did.
+fn remove<T>(items: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> bool {
+    let before = items.len();
+    items.retain(|item| !matches(item));
+    items.len() < before
 }
 
 /// The fake in one provider's place, which keeps its name, capabilities and ranking.
@@ -203,13 +253,16 @@ impl Fake {
         let org = call.org.clone();
         let mut state = self.record(call.permission(permission.clone()))?;
         let access = state.repos.entry(self.key(&org, repo)).or_default();
+        let already = access
+            .iter()
+            .any(|access| access.subject.is(subject) && access.permission == *permission);
         access.retain(|access| !access.subject.is(subject));
         access.push(RepoAccess {
             id: None,
             subject: subject.clone(),
             permission: permission.clone(),
         });
-        Ok(Receipt::default())
+        Ok(receipt(already))
     }
 
     fn send_invitation(
@@ -321,10 +374,11 @@ impl Provider for Fake {
     ) -> Result<Receipt> {
         let call = self.call(Operation::CancelRepoInvitation, org).target(repo);
         let mut state = self.record(call.subject(invitation))?;
+        let mut removed = false;
         if let Some(invitations) = state.repo_invitations.get_mut(&self.key(org, repo)) {
-            invitations.retain(|known| known.id.as_deref() != Some(invitation));
+            removed = remove(invitations, |known| known.id.as_deref() == Some(invitation));
         }
-        Ok(Receipt::default())
+        Ok(receipt(!removed))
     }
 
     async fn failed_invitations(&self, org: &str) -> Result<Vec<Invitation>> {
@@ -337,9 +391,9 @@ impl Provider for Fake {
         Ok(Vec::new())
     }
 
-    async fn role_permissions(&self, org: &str) -> Result<Vec<RolePermission>> {
+    async fn role_permissions(&self, org: &str) -> Result<RolePermissions> {
         drop(self.record(self.call(Operation::RolePermissions, org))?);
-        Ok(Vec::new())
+        Ok(RolePermissions::default())
     }
 
     async fn rotate_token(
@@ -358,7 +412,8 @@ impl Provider for Fake {
 
     async fn remove_member(&self, org: &str, user: &str) -> Result<Receipt> {
         drop(self.record(self.call(Operation::RemoveMember, org).subject(user))?);
-        Ok(Receipt::default())
+        // An organization has no members here...
+        Ok(receipt(true))
     }
 
     async fn members(&self, org: &str) -> Result<Vec<Member>> {
@@ -378,10 +433,11 @@ impl Provider for Fake {
     async fn cancel_invitation(&self, org: &str, invitation: &str) -> Result<Receipt> {
         let call = self.call(Operation::CancelInvitation, org);
         let mut state = self.record(call.target(invitation))?;
+        let mut removed = false;
         if let Some(invitations) = state.invitations.get_mut(&self.org(org)) {
-            invitations.retain(|known| known.id.as_deref() != Some(invitation));
+            removed = remove(invitations, |known| known.id.as_deref() == Some(invitation));
         }
-        Ok(Receipt::default())
+        Ok(receipt(!removed))
     }
 
     async fn teams(&self, org: &str) -> Result<Vec<Team>> {
@@ -418,10 +474,11 @@ impl Provider for Fake {
 
     async fn delete_team(&self, org: &str, team: &str) -> Result<Receipt> {
         let mut state = self.record(self.call(Operation::DeleteTeam, org).target(team))?;
+        let mut removed = false;
         if let Some(teams) = state.teams.get_mut(&self.org(org)) {
-            teams.retain(|known| known.slug != team);
+            removed = remove(teams, |known| known.slug == team);
         }
-        Ok(Receipt::default())
+        Ok(receipt(!removed))
     }
 
     async fn team_members(&self, org: &str, team: &str) -> Result<Vec<Member>> {
@@ -443,22 +500,28 @@ impl Provider for Fake {
         let call = self.call(Operation::AddTeamMember, org).target(team);
         let mut state = self.record(call.subject(user).permission(role.to_string()))?;
         let members = state.members.entry(self.key(org, team)).or_default();
+        let role = Some(role.to_string());
+        let already = members
+            .iter()
+            .any(|member| member.username == user && member.role == role);
         members.retain(|member| member.username != user);
         members.push(Member {
             id: user.to_owned(),
             username: user.to_owned(),
-            role: Some(role.to_string()),
+            name: Some(user.to_owned()),
+            role,
         });
-        Ok(Receipt::default())
+        Ok(receipt(already))
     }
 
     async fn remove_team_member(&self, org: &str, team: &str, user: &str) -> Result<Receipt> {
         let call = self.call(Operation::RemoveTeamMember, org).target(team);
         let mut state = self.record(call.subject(user))?;
+        let mut removed = false;
         if let Some(members) = state.members.get_mut(&self.key(org, team)) {
-            members.retain(|member| member.username != user);
+            removed = remove(members, |member| member.username == user);
         }
-        Ok(Receipt::default())
+        Ok(receipt(!removed))
     }
 
     async fn repo_access(&self, org: &str, repo: &str) -> Result<Vec<RepoAccess>> {
@@ -512,6 +575,7 @@ impl Provider for Fake {
         Ok(Some(Member {
             id: email.to_owned(),
             username: email.to_owned(),
+            name: Some(email.to_owned()),
             role: None,
         }))
     }
@@ -544,6 +608,11 @@ impl Provider for Fake {
         Ok(Page::default())
     }
 
+    async fn find_repository(&self, id: &str) -> Result<Option<Repository>> {
+        drop(self.record(self.call(Operation::FindRepository, "").target(id))?);
+        Ok(None)
+    }
+
     async fn repo_invitation(
         &self,
         org: &str,
@@ -568,10 +637,11 @@ impl Provider for Fake {
     async fn revoke_repo(&self, org: &str, repo: &str, subject: &Subject) -> Result<Receipt> {
         let call = self.call(Operation::RevokeRepo, org).target(repo);
         let mut state = self.record(call.subject(subject.name()))?;
+        let mut removed = false;
         if let Some(access) = state.repos.get_mut(&self.key(org, repo)) {
-            access.retain(|access| !access.subject.is(subject));
+            removed = remove(access, |access| access.subject.is(subject));
         }
-        Ok(Receipt::default())
+        Ok(receipt(!removed))
     }
 
     async fn effective_access(

@@ -607,6 +607,7 @@ async fn the_fake_answers_every_operation(app: Application) {
     github.repositories("acme", None).await.unwrap();
     bitbucket.projects("acme", None).await.unwrap();
     gitlab.all_repositories(None).await.unwrap();
+    assert_eq!(gitlab.find_repository("42").await.unwrap(), None);
     gitlab.all_groups(None).await.unwrap();
     github
         .invite_to_teams(
@@ -647,7 +648,7 @@ async fn the_fake_answers_every_operation(app: Application) {
     fake.assert_sent(|call| {
         call.operation == Operation::InviteToTeams && call.target.as_deref() == Some("oncall")
     });
-    for operation in &Operation::ALL[16..26] {
+    for operation in &Operation::ALL[16..27] {
         assert!(
             fake.calls().iter().any(|call| call.operation == *operation),
             "{operation} wasn't recorded"
@@ -850,8 +851,8 @@ async fn custom_roles_and_their_permissions(app: Application) {
     assert_eq!(roles[0].base, Permission::Write);
     assert_eq!(roles[0].permission, Permission::Native("deployer".into()));
     let permissions = github.role_permissions("acme").await.unwrap();
-    assert_eq!(permissions.len(), 2);
-    assert!(permissions[1].organization);
+    assert_eq!(permissions.items.len(), 2);
+    assert!(permissions.items[1].organization);
 
     let gitlab = provider("gitlab").await;
     let roles = gitlab.custom_roles("acme").await.unwrap();
@@ -861,7 +862,7 @@ async fn custom_roles_and_their_permissions(app: Application) {
         Permission::Native("developer:7".into())
     );
     assert_eq!(
-        gitlab.role_permissions("acme").await.unwrap()[0].name,
+        gitlab.role_permissions("acme").await.unwrap().items[0].name,
         "read_code"
     );
     let cloud = app
@@ -1056,11 +1057,18 @@ async fn the_fake_answers_the_rest(app: Application) {
     );
     assert!(github.failed_invitations("acme").await.unwrap().is_empty());
     assert!(github.custom_roles("acme").await.unwrap().is_empty());
-    assert!(github.role_permissions("acme").await.unwrap().is_empty());
+    assert!(
+        github
+            .role_permissions("acme")
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
     let rotated = gitlab.rotate_token(None, None).await.unwrap();
     assert_eq!(rotated.token, "fake-token");
 
-    for operation in &Operation::ALL[26..] {
+    for operation in &Operation::ALL[27..] {
         assert!(
             fake.calls().iter().any(|call| call.operation == *operation),
             "{operation} wasn't recorded"

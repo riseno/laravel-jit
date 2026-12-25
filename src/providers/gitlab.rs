@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::http;
 use crate::{
     CustomRole, Error, Health, Invitation, Invitee, Member, Named, Operation, Page, Permission,
-    Provider, Receipt, RepoAccess, Repository, Result, RolePermission, RotatedToken, Subject, Team,
-    TeamRole, TeamSpec,
+    Provider, Receipt, RepoAccess, Repository, Result, RolePermission, RolePermissions,
+    RotatedToken, Subject, Team, TeamRole, TeamSpec,
 };
 
 const NAME: &str = "gitlab";
@@ -107,6 +107,7 @@ impl GitLab {
         Operation::Health,
         Operation::Repositories,
         Operation::AllRepositories,
+        Operation::FindRepository,
         Operation::AllGroups,
         Operation::AddMember,
         Operation::GrantRepoUntil,
@@ -291,8 +292,20 @@ impl GitLab {
                 &[("id", id)],
             )?
             .json(membership(json!({ "user_id": user }), role, expires_on)?);
+        let mut already = false;
         let response = match http::send(NAME, added).await {
             Err(error) if error.is_status(409) => {
+                let had = self
+                    .get(
+                        &format!("/{members}/{{id}}/members/{{user}}"),
+                        &[("id", id), ("user", &user.to_string())],
+                    )
+                    .await;
+                already = had.is_ok_and(|had| {
+                    level(&had["access_level"]) == Self::to_native(role).unwrap_or_default()
+                        && had["member_role"]["id"].as_u64() == Self::custom(role).map(|(_, id)| id)
+                        && expires_on.is_none_or(|date| had["expires_at"] == date.to_string())
+                });
                 let changed = self
                     .api(
                         Method::PUT,
@@ -307,7 +320,10 @@ impl GitLab {
         if response.status == 202 {
             return Err(queued());
         }
-        Ok(http::receipt(&response, None))
+        Ok(Receipt {
+            already,
+            ..http::receipt(&response, None)
+        })
     }
 
     /// A share keeps its expiry unless a new one is given: sharing again mustn't make temporary
@@ -338,6 +354,12 @@ impl GitLab {
             Err(error) if error.is_status(409) => {
                 let shares = self.shares(project).await?;
                 let before = shares.iter().find(|share| share.group == group);
+                if before.is_some_and(|before| {
+                    before.level == level
+                        && expires_on.is_none_or(|date| before.expires_on == Some(date))
+                }) {
+                    return Ok(http::unchanged());
+                }
                 let expires_on = expires_on.or(before.and_then(|share| share.expires_on));
                 self.unshare(project, group).await?;
                 match self.share(project, group, level, expires_on).await {
@@ -608,6 +630,13 @@ fn repository(org: &str, project: &Value, name: String) -> Repository {
     }
 }
 
+/// A project found across the account, whose `org` is the first part of its path.
+fn listed(project: &Value) -> Option<Repository> {
+    let full = http::text(&project["path_with_namespace"]);
+    let (org, name) = full.split_once('/')?;
+    Some(repository(org, project, name.to_owned()))
+}
+
 /// A project's path within `org`, a group's full path.
 fn within<'a>(org: &str, full: &'a str) -> Option<&'a str> {
     full.split_at_checked(org.len())
@@ -648,6 +677,7 @@ fn member(value: &Value, role: String) -> Member {
     Member {
         id: http::text(&value["id"]),
         username: http::text(&value["username"]),
+        name: http::optional(&value["name"]),
         role: Some(role),
     }
 }
@@ -802,7 +832,7 @@ impl Provider for GitLab {
     }
 
     /// From GraphQL, the only API that lists them.
-    async fn role_permissions(&self, _org: &str) -> Result<Vec<RolePermission>> {
+    async fn role_permissions(&self, _org: &str) -> Result<RolePermissions> {
         let url = format!("{}/graphql", self.url.trim_end_matches("/v4"));
         let request = self.request(Method::POST, &url)?.json(json!({
             "query": "query { memberRolePermissions { nodes { value description } } }"
@@ -816,14 +846,18 @@ impl Provider for GitLab {
                 message: "its GraphQL API answered no member role permissions".to_owned(),
             });
         };
-        Ok(nodes
+        let items = nodes
             .iter()
             .map(|node| RolePermission {
                 name: http::text(&node["value"]).to_lowercase(),
                 description: http::optional(&node["description"]),
                 organization: false,
             })
-            .collect())
+            .collect();
+        Ok(RolePermissions {
+            items,
+            failed: None,
+        })
     }
 
     /// Self-rotation, which the token needs the `api` or `self_rotate` scope for. GitLab revokes
@@ -1061,7 +1095,11 @@ impl Provider for GitLab {
 
     /// GitLab searches public addresses, and with an administrator's token private ones too. Only
     /// someone whose profile shows the address is answered: a search also matches names.
-    async fn find_user(&self, _org: &str, email: &str) -> Result<Option<Member>> {
+    ///
+    /// Anyone else's private address, such as that of someone who accepted an invitation, can't be
+    /// looked up, with one exception: a group's owner on gitlab.com sees the addresses of the
+    /// group's enterprise users, so its members are searched too when `org` names it.
+    async fn find_user(&self, org: &str, email: &str) -> Result<Option<Member>> {
         let email = http::email(email)?;
         let request = self
             .request(Method::GET, "/users")?
@@ -1081,6 +1119,7 @@ impl Provider for GitLab {
         let user_of = |user: &Value| Member {
             id: http::text(&user["id"]),
             username: http::text(&user["username"]),
+            name: http::optional(&user["name"]),
             role: None,
         };
         if let Some(user) = found.iter().find(|user| has(user)) {
@@ -1094,7 +1133,24 @@ impl Provider for GitLab {
                 return Ok(Some(user_of(&profile)));
             }
         }
-        Ok(None)
+        // Only gitlab.com has enterprise users, whose addresses are on domains their company
+        // proved it owns. A member's address elsewhere may be one nobody confirmed...
+        if org.is_empty() || self.url != "https://gitlab.com/api/v4" {
+            return Ok(None);
+        }
+        let request = self
+            .api(Method::GET, "/groups/{group}/members", &[("group", org)])?
+            .redact_url()
+            .query([("query", email), ("per_page", "100")]);
+        match http::json::<Vec<Value>>(NAME, request).await {
+            Ok(members) => Ok(members
+                .iter()
+                .find(|member| is(&member["email"]))
+                .map(user_of)),
+            // Not a group the token can list...
+            Err(Error::NotFound { .. } | Error::Forbidden { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The token itself, whatever `org` is: a group, project or personal access token.
@@ -1152,15 +1208,20 @@ impl Provider for GitLab {
         let (projects, more) = self
             .page("/projects", &[], &[("membership", "true")], page)
             .await?;
-        let repos = projects
-            .iter()
-            .filter_map(|project| {
-                let full = http::text(&project["path_with_namespace"]);
-                let (org, name) = full.split_once('/')?;
-                Some(repository(org, project, name.to_owned()))
-            })
-            .collect();
+        let repos = projects.iter().filter_map(listed).collect();
         Ok(http::paged(repos, page, more))
+    }
+
+    /// One request. A project's ID is its number.
+    async fn find_repository(&self, id: &str) -> Result<Option<Repository>> {
+        if id.parse::<u64>().is_err() {
+            return Err(Error::Invalid(format!("`{id}` isn't a GitLab project ID")));
+        }
+        match self.get("/projects/{id}", &[("id", id)]).await {
+            Ok(project) => Ok(listed(&project)),
+            Err(error) if error.is_status(404) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn all_groups(&self, cursor: Option<&str>) -> Result<Page<Team>> {

@@ -75,6 +75,39 @@ pub trait Provider: Send + Sync + 'static {
         false
     }
 
+    /// Refuse to give `wanted` directly to someone who holds `held`, when it wouldn't give all of
+    /// that: a direct grant replaces what they hold, and nothing puts it back. It's the check
+    /// before [`grant_repo`](Self::grant_repo), [`add_member`](Self::add_member) and invitations,
+    /// which don't check themselves:
+    ///
+    /// ```
+    /// # async fn example(provider: &dyn laravel_jit::Provider) -> laravel_jit::Result<()> {
+    /// use laravel_jit::{Permission, Subject};
+    ///
+    /// let (user, wanted) = (Subject::User("octocat".into()), Permission::Write);
+    /// if let Some(held) = provider.effective_access("acme", "api", "octocat").await? {
+    ///     provider.check_not_lowering(&held, &wanted)?;
+    /// }
+    /// provider.grant_repo("acme", "api", &user, &wanted).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// It goes by [`covers`](Self::covers), so what can't be compared is refused, as most custom
+    /// roles can't. That's stricter than `Jit::grant`, which puts back what was there once the
+    /// grant ends.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::Invalid`] when `wanted` doesn't cover `held`.
+    fn check_not_lowering(&self, held: &Permission, wanted: &Permission) -> Result<()> {
+        if self.covers(wanted, held) {
+            return Ok(());
+        }
+        Err(Error::Invalid(format!(
+            "`{held}` is held already, and `{wanted}` doesn't give all of it, so granting it would lower them: take that access away first, or grant a permission that covers it"
+        )))
+    }
+
     /// The permission this host's own name for a level means: the shared one when there is one, so
     /// GitLab's `owner` is [`Permission::Admin`]. A grant's permission goes through it before an
     /// approval rule sees it.
@@ -281,6 +314,21 @@ pub trait Provider: Send + Sync + 'static {
         Err(self.unsupported(Operation::AllRepositories))
     }
 
+    /// The repository with this [`Repository::id`], or `None` when there's none the credentials
+    /// can see:
+    ///
+    /// ```no_run
+    /// # async fn example(gitlab: &dyn laravel_jit::Provider) -> laravel_jit::Result<()> {
+    /// if let Some(project) = gitlab.find_repository("42").await? {
+    ///     let access = gitlab.repo_access(&project.org, &project.name).await?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    async fn find_repository(&self, id: &str) -> Result<Option<Repository>> {
+        let _ = id;
+        Err(self.unsupported(Operation::FindRepository))
+    }
+
     /// A page of every group the credentials can see, across the account, subgroups too. Each
     /// [`Team::slug`] is the group's full path, which an organization or a [`Subject::Team`] takes.
     async fn all_groups(&self, cursor: Option<&str>) -> Result<Page<Team>> {
@@ -398,8 +446,19 @@ pub trait Provider: Send + Sync + 'static {
         Err(self.unsupported(Operation::CustomRoles))
     }
 
-    /// The fine-grained permissions a custom role can be made of.
-    async fn role_permissions(&self, org: &str) -> Result<Vec<RolePermission>> {
+    /// The fine-grained permissions a custom role can be made of. GitHub has two lists of them,
+    /// and when one of them can't be read, the other is still answered, with
+    /// [`failed`](RolePermissions::failed) saying which and why:
+    ///
+    /// ```no_run
+    /// # async fn example(github: &dyn laravel_jit::Provider) -> laravel_jit::Result<()> {
+    /// let found = github.role_permissions("acme").await?;
+    /// if let Some(failed) = found.failed {
+    ///     tracing::warn!(organization = failed.organization, "{}", failed.error);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    async fn role_permissions(&self, org: &str) -> Result<RolePermissions> {
         let _ = org;
         Err(self.unsupported(Operation::RolePermissions))
     }
@@ -499,6 +558,7 @@ pub enum Operation {
     Repositories,
     Projects,
     AllRepositories,
+    FindRepository,
     AllGroups,
     AddMember,
     GrantRepoUntil,
@@ -516,7 +576,7 @@ pub enum Operation {
 
 impl Operation {
     /// Every operation, in the order of the [`Provider`] methods.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::Invite,
         Self::RemoveMember,
         Self::Members,
@@ -538,6 +598,7 @@ impl Operation {
         Self::Repositories,
         Self::Projects,
         Self::AllRepositories,
+        Self::FindRepository,
         Self::AllGroups,
         Self::AddMember,
         Self::GrantRepoUntil,
@@ -578,6 +639,7 @@ impl Operation {
             Self::Repositories => "repositories",
             Self::Projects => "projects",
             Self::AllRepositories => "all_repositories",
+            Self::FindRepository => "find_repository",
             Self::AllGroups => "all_groups",
             Self::AddMember => "add_member",
             Self::GrantRepoUntil => "grant_repo_until",
@@ -657,6 +719,8 @@ pub struct Member {
     /// What the provider calls the user in paths: a GitHub login, a GitLab username, a Bitbucket
     /// account ID.
     pub username: String,
+    /// What to show people for them: a GitLab name, a Bitbucket nickname, or a GitHub login.
+    pub name: Option<String>,
     /// The member's role, in the provider's words, when it says.
     pub role: Option<String>,
 }
@@ -860,6 +924,23 @@ pub struct RolePermission {
     pub organization: bool,
 }
 
+/// The fine-grained permissions of [`Provider::role_permissions`], as far as they could be read.
+#[derive(Debug, Default)]
+pub struct RolePermissions {
+    pub items: Vec<RolePermission>,
+    /// The list that couldn't be read, whose permissions aren't in `items`.
+    pub failed: Option<FailedList>,
+}
+
+/// One of GitHub's two lists of fine-grained permissions that couldn't be read.
+#[derive(Debug)]
+pub struct FailedList {
+    /// Whether it's the organization's permissions, rather than the repositories', as
+    /// [`RolePermission::organization`] says.
+    pub organization: bool,
+    pub error: Error,
+}
+
 /// A token that replaced the one the credentials had.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RotatedToken {
@@ -879,13 +960,21 @@ impl fmt::Debug for RotatedToken {
 
 #[cfg(any(feature = "github", feature = "bitbucket"))]
 impl RepoAccess {
-    /// Whether `access` lists the subject, by their name or ID.
+    /// What `access` lists for the subject, by their name or ID.
+    pub(crate) fn of<'a>(access: &'a [Self], subject: &Subject) -> Option<&'a Permission> {
+        access
+            .iter()
+            .find(|access| {
+                access.subject.is(subject)
+                    || (access.subject.kind() == subject.kind()
+                        && access.id.as_deref() == Some(subject.name()))
+            })
+            .map(|access| &access.permission)
+    }
+
+    /// Whether `access` lists the subject.
     pub(crate) fn lists(access: &[Self], subject: &Subject) -> bool {
-        access.iter().any(|access| {
-            access.subject.is(subject)
-                || (access.subject.kind() == subject.kind()
-                    && access.id.as_deref() == Some(subject.name()))
-        })
+        Self::of(access, subject).is_some()
     }
 }
 
@@ -899,7 +988,18 @@ impl Member {
     }
 }
 
-/// What a provider said about a change it made.
+/// What a provider said about a change it made:
+///
+/// ```no_run
+/// # async fn example(github: &dyn laravel_jit::Provider) -> laravel_jit::Result<()> {
+/// use laravel_jit::Subject;
+///
+/// let user = Subject::User("octocat".into());
+/// if github.revoke_repo("acme", "api", &user).await?.already {
+///     // They had no access there to take away.
+/// }
+/// # Ok(()) }
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     /// The provider's ID for the request, from `X-GitHub-Request-Id` or `X-Request-Id`, which
@@ -908,6 +1008,9 @@ pub struct Receipt {
     /// The ID of what the change created, such as the invitation GitHub sends a user who isn't a
     /// member of the organization yet.
     pub id: Option<String>,
+    /// Whether it was so already, so nothing changed. It's `false` when the host's answer doesn't
+    /// say and what was there couldn't be read.
+    pub already: bool,
 }
 
 #[cfg(test)]

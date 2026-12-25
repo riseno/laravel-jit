@@ -327,7 +327,8 @@ async fn a_provider_works_without_grants(app: Application) {
         .await
         .unwrap();
 
-    http.assert_sent_count(1);
+    // The write, after reading what was there, for the receipt's `already`...
+    http.assert_sent_count(2);
     assert!(jit.grants(&[]).await.unwrap().is_empty());
     assert!(jit.audit(None).await.unwrap().is_empty());
 }

@@ -105,6 +105,7 @@ impl Provider for Memory {
         members.push(Member {
             id: user.to_owned(),
             username: user.to_owned(),
+            name: None,
             role: Some(role.to_string()),
         });
         Ok(Receipt::default())

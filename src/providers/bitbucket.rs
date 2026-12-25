@@ -30,7 +30,8 @@ pub struct BitbucketConfig {
     pub url: String,
     /// A workspace access token, or another OAuth access token, read from `BITBUCKET_TOKEN`.
     /// Bitbucket doesn't let access tokens read or change permissions, so it serves only
-    /// [`members`](Provider::members).
+    /// [`members`](Provider::members). That's from Bitbucket's documentation: grants and reads of
+    /// permissions with a workspace access token are untested against the live API.
     #[env("BITBUCKET_TOKEN")]
     pub token: Option<String>,
     /// An OAuth consumer's key, read from `BITBUCKET_CONSUMER_KEY`. Its schema lists the
@@ -301,6 +302,16 @@ impl Bitbucket {
     }
 }
 
+/// A user by their account ID, with `id` the field their ID is, and their nickname to show.
+fn member(user: &Value, id: &str) -> Member {
+    Member {
+        id: http::text(&user[id]),
+        username: http::text(&user["account_id"]),
+        name: http::optional(&user["nickname"]).or_else(|| http::optional(&user["display_name"])),
+        role: None,
+    }
+}
+
 /// A repository's permission settings, or a project's for `project:KEY`.
 fn settings(workspace: &str, repo: &str) -> (String, Vec<(&'static str, String)>) {
     match repo.strip_prefix("project:") {
@@ -396,11 +407,7 @@ impl Provider for Bitbucket {
             .await?;
         Ok(members
             .iter()
-            .map(|membership| Member {
-                id: http::text(&membership["user"]["uuid"]),
-                username: http::text(&membership["user"]["account_id"]),
-                role: None,
-            })
+            .map(|membership| member(&membership["user"], "uuid"))
             .collect())
     }
 
@@ -432,11 +439,7 @@ impl Provider for Bitbucket {
                     .as_str()
                     .is_some_and(|known| known.eq_ignore_ascii_case(email))
             })
-            .map(|user| Member {
-                id: http::text(&user["uuid"]),
-                username: http::text(&user["account_id"]),
-                role: None,
-            }))
+            .map(|user| member(user, "uuid")))
     }
 
     /// Reads the workspace, then one of each of what grants change: a `403` or `404` there is
@@ -554,11 +557,7 @@ impl Provider for Bitbucket {
             .group_members(workspace, group)
             .await?
             .iter()
-            .map(|member| Member {
-                id: http::text(&member["account_id"]),
-                username: http::text(&member["account_id"]),
-                role: None,
-            })
+            .map(|found| member(found, "account_id"))
             .collect())
     }
 
@@ -598,7 +597,7 @@ impl Provider for Bitbucket {
         match http::send(NAME, request).await {
             Ok(response) => Ok(http::receipt(&response, None)),
             // A member already...
-            Err(error) if error.is_status(409) => Ok(Receipt::default()),
+            Err(error) if error.is_status(409) => Ok(http::unchanged()),
             Err(error) => Err(error),
         }
     }
@@ -609,6 +608,8 @@ impl Provider for Bitbucket {
         group: &str,
         user: &str,
     ) -> Result<Receipt> {
+        let is = |member: &Value| member["account_id"] == user || member["uuid"] == user;
+        let had = self.group_members(workspace, group).await;
         let request = self
             .legacy(
                 Method::DELETE,
@@ -617,14 +618,12 @@ impl Provider for Bitbucket {
             )
             .await?
             .redact_url();
-        http::gone(http::send(NAME, request).await, async {
-            Ok(self
-                .group_members(workspace, group)
-                .await?
-                .iter()
-                .any(|member| member["account_id"] == user || member["uuid"] == user))
+        let mut receipt = http::gone(http::send(NAME, request).await, async {
+            Ok(self.group_members(workspace, group).await?.iter().any(is))
         })
-        .await
+        .await?;
+        receipt.already |= had.is_ok_and(|had| !had.iter().any(is));
+        Ok(receipt)
     }
 
     /// The explicit user and group permissions of the repository or project.
@@ -656,29 +655,39 @@ impl Provider for Bitbucket {
         subject: &Subject,
         permission: &Permission,
     ) -> Result<Receipt> {
+        let had = self.repo_access(workspace, repo).await;
+        let native = Self::to_native(permission);
         let (path, parameters) = setting(workspace, repo, subject);
         let request = self
             .api(Method::PUT, &path, parameters)
             .await?
             .redact_url()
-            .json(json!({ "permission": Self::to_native(permission) }));
+            .json(json!({ "permission": &native }));
         let response = http::send(NAME, request).await?;
-        Ok(http::receipt(&response, None))
+        Ok(Receipt {
+            already: had.is_ok_and(|had| {
+                RepoAccess::of(&had, subject) == Some(&Self::from_native(&native))
+            }),
+            ..http::receipt(&response, None)
+        })
     }
 
     async fn revoke_repo(&self, workspace: &str, repo: &str, subject: &Subject) -> Result<Receipt> {
+        let had = self.repo_access(workspace, repo).await;
         let (path, parameters) = setting(workspace, repo, subject);
         let request = self
             .api(Method::DELETE, &path, parameters)
             .await?
             .redact_url();
-        http::gone(http::send(NAME, request).await, async {
+        let mut receipt = http::gone(http::send(NAME, request).await, async {
             Ok(RepoAccess::lists(
                 &self.repo_access(workspace, repo).await?,
                 subject,
             ))
         })
-        .await
+        .await?;
+        receipt.already |= had.is_ok_and(|had| !RepoAccess::lists(&had, subject));
+        Ok(receipt)
     }
 
     /// The highest permission from the user's own and their groups'. Bitbucket has it for

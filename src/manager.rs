@@ -119,14 +119,33 @@ impl Jit {
         Ok(provider)
     }
 
-    /// Drop the provider [`build`](Self::build) kept for these credentials, with its tokens, as
-    /// when a tenant rotates or removes them.
+    /// Drop the provider [`build`](Self::build) kept for these credentials, with its tokens.
+    ///
+    /// An application must call it when a tenant disconnects, or rotates or replaces their
+    /// credentials, with the credentials as they were, so before it deletes them. Nothing else
+    /// takes a tenant's token out of memory while the process runs. It drops it from this process
+    /// only, so call it wherever `build` was called, such as in each server's handler and queue
+    /// worker, or restart them.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "gitlab")]
+    /// # fn example(jit: &laravel_jit::Jit, stored_token: String) {
+    /// use laravel_jit::GitLabConfig;
+    ///
+    /// jit.forget(GitLabConfig::token(stored_token));
+    /// // ...then delete the stored token.
+    /// # }
+    /// ```
     #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
     pub fn forget(&self, credentials: impl Into<Credentials>) {
+        let fingerprint = credentials.into().fingerprint();
+        if let Some(fake) = self.faked() {
+            fake.forgot(fingerprint);
+        }
         self.built
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&credentials.into().fingerprint());
+            .remove(&fingerprint);
     }
 
     /// Answer every provider from memory from now on, in an application's tests: the registered

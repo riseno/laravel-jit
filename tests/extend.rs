@@ -54,6 +54,7 @@ impl Provider for Gitea {
             .map(|member| Member {
                 id: member["id"].to_string(),
                 username: member["login"].as_str().unwrap_or_default().to_owned(),
+                name: None,
                 role: None,
             })
             .collect())

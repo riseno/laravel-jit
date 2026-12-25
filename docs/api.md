@@ -27,7 +27,7 @@ Every provider shares this vocabulary:
 | User | Login | Username, or numeric user ID | Account ID, or `{UUID}` |
 | Project (a group of repositories) | | | Project, by key |
 
-Granting a permission a user or team already has isn't an error, and neither is removing access that's already gone. A host answers `404` for what the credentials can't see too, so a removal that gets one reads the list, and fails unless the access is gone from it. Lists follow every page, by the `Link` header, or GitLab's `X-Next-Page` when there's no link, on the same host and up to 1,000 pages. An answer over 10 MB fails, and so does a redirect: set the host's final URL. A `429` or `503` with `Retry-After` is retried when the wait fits in the request's minute, and a dropped connection, `502` or `504` is retried for requests that can't change anything twice. A spent rate limit fails with `Error::RateLimited` and its reset time, from GitHub's `X-RateLimit-*` or GitLab's `RateLimit-*` headers. Other refusals fail with a typed error that says what went wrong: `Error::Unauthorized` for a `401`, `Forbidden` for a `403`, `NotFound` for a `404`, `Conflict` for a `409`, `Rejected` for a `422`, and `Api` with the status for the rest, each with the provider's message. `Error::is_status(code)` matches any of them.
+Granting a permission a user or team already has isn't an error, and neither is removing access that's already gone. A host answers `404` for what the credentials can't see too, so a removal that gets one reads the list, and fails unless the access is gone from it. Lists follow every page, by the `Link` header, or GitLab's `X-Next-Page` when there's no link, on the same host and up to 1,000 pages. An answer over 10 MB fails, and so does a redirect: set the host's final URL. A `429` or `503` with `Retry-After` is retried when the wait fits in the request's minute, and a dropped connection, `502` or `504` is retried for requests that can't change anything twice. A spent rate limit fails with `Error::RateLimited` and its reset time, from GitHub's `X-RateLimit-*` or GitLab's `RateLimit-*` headers. GitHub's secondary rate limit, a `403` or `429` with `Retry-After` or a message about a rate limit, is `RateLimited` too, until `Retry-After`, or for a minute when it gives none. Other refusals fail with a typed error that says what went wrong: `Error::Unauthorized` for a `401`, `Forbidden` for a `403`, `NotFound` for a `404`, `Conflict` for a `409`, `Rejected` for a `422`, and `Api` with the status for the rest, each with the provider's message. `Error::is_status(code)` matches any of them.
 
 Tokens travel in `Authorization` headers, which Laravel's HTTP client redacts, and paths that carry an email address or a Bitbucket account ID are sent with `redact_url`. An answer that can't be read fails without quoting its body, and a token that a host repeats in an error is replaced, so tokens stay out of errors, logs and the audit log. A test captures every span and log line, at every level, through each provider's calls to check it.
 
@@ -56,9 +56,9 @@ A GitHub App signs a JSON Web Token with its private key and trades it for an in
 
 A classic token needs the `admin:org` and `repo` scopes. Inviting people and removing members takes an organization owner's token.
 
-For `health`, a GitHub App's installation is read: it has to be on the organization, not suspended, with `members: write` and `administration: write`. A classic token's scopes must include `admin:org` and `repo`. A fine-grained token doesn't say what it holds, so only whether it reads the organization is checked. `find_user` finds only addresses people made public on their GitHub profile; GitHub has no other lookup.
+For `health`, a GitHub App's installation is read: it has to be on the organization, not suspended, with `members: write` and `administration: write`. A classic token's scopes must include `admin:org` and `repo`. A fine-grained token doesn't say what it holds, so only whether it reads the organization is checked. `find_user` finds only addresses people made public on their GitHub profile; GitHub has no other lookup. A member's `name` is their login. GitHub answers `204` to a change that was so already, so for a `Receipt`'s `already`, `grant_repo`, `revoke_repo`, `add_team_member` and `remove_team_member` read what's there first. A read that fails doesn't stop the change, and `already` is then `false`.
 
-`custom_roles` and `role_permissions` are GitHub Enterprise Cloud's: another plan answers `404` or `422`, which is the error you get. They need Organization **Custom repository roles: Read**, or the `admin:org` scope. `failed_invitations` needs what invitations do.
+`custom_roles` and `role_permissions` are GitHub Enterprise Cloud's: another plan answers `404` or `422`, which is the error you get. `role_permissions` reads two lists, and when one fails, it answers the other and says which in `failed`; it's an error only when both do. They need Organization **Custom repository roles: Read**, or the `admin:org` scope. `failed_invitations` needs what invitations do.
 
 Only a member of the organization can be added to a team: `add_team_member` refuses anyone else, as GitHub would invite them to the whole organization. A user outside the organization gets an invitation to the repository rather than access, which they have once they accept it. Removing a user also withdraws the repository invitations they haven't accepted. `remove_member` withdraws their invitation to the organization too, but one sent to an email address stays until `cancel_invitation`. GitHub deletes a removed collaborator's private forks of the repository, so revoking access does too.
 
@@ -73,7 +73,7 @@ GITLAB_TOKEN=                   # a group, project or personal access token
 
 The token needs the `api` scope. A group access token with the Owner role covers the group, its subgroups and its projects. A personal access token acts with its user's roles: Owner of the group for invitations and members, and Maintainer of a project for its members and for sharing it with a group.
 
-For `health`, the token needs the `api` scope and to be active, and `expires_on` is when it stops. It says nothing about `org`: list its `repositories` to see whether the token reaches it. `find_user` finds public addresses, and with an administrator's token on a self-managed GitLab private ones too, once they're confirmed: anyone can sign up with someone else's. `repositories` lists a group's projects and its subgroups', `all_repositories` every project the token's user is a member of, and `all_groups` every group it sees.
+For `health`, the token needs the `api` scope and to be active, and `expires_on` is when it stops. It says nothing about `org`: list its `repositories` to see whether the token reaches it. `find_user` finds public addresses, and with an administrator's token on a self-managed GitLab private ones too, once they're confirmed: anyone can sign up with someone else's. Anyone else's private address can't be looked up, so someone who accepted an invitation may not be found by email. The one exception: a group's owner on gitlab.com sees the addresses of the group's [enterprise users](https://docs.gitlab.com/user/enterprise_user/), and when `org` names that group, its members are searched for the address too. A member's `name` is their GitLab name. `find_repository(id)` is `GET /projects/:id`, and answers `org` as the first part of the project's path, as `all_repositories` does. `repositories` lists a group's projects and its subgroups', `all_repositories` every project the token's user is a member of, and `all_groups` every group it sees.
 
 `add_member` gives a group or subgroup membership any level, and `grant_repo_until` a project one. GitLab removes each on its date. Without a date, a membership that has one keeps it, and a project shared with a group again keeps the share's.
 
@@ -93,11 +93,13 @@ BITBUCKET_API_TOKEN=         # an API token with Bitbucket scopes
 # or an OAuth consumer's key and secret
 BITBUCKET_CONSUMER_KEY=      # the consumer's Key
 BITBUCKET_CONSUMER_SECRET=   # the consumer's Secret
-# or a workspace access token, which lists members only
+# or a workspace access token, which lists members only: untested for permissions
 BITBUCKET_TOKEN=
 ```
 
-Bitbucket documents only API tokens, which replaced app passwords, for reading and changing permissions. Give the token `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`, and `admin:project:bitbucket` for project permissions. An OAuth consumer trades its key and secret for an hour's access token through the client credentials grant, and its schema lists the `repository:admin` and `project:admin` scopes, but the permission endpoints' own descriptions name only API tokens. Bitbucket doesn't let access tokens read or change permissions at all.
+Bitbucket documents only API tokens, which replaced app passwords, for reading and changing permissions. Give the token `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`, and `admin:project:bitbucket` for project permissions. An OAuth consumer trades its key and secret for an hour's access token through the client credentials grant, and its schema lists the `repository:admin` and `project:admin` scopes, but the permission endpoints' own descriptions name only API tokens. Bitbucket doesn't let access tokens read or change permissions at all. That's from its documentation: a workspace access token for permissions and grants is untested against the live API.
+
+A member's `name` is their Bitbucket nickname, or else their display name. For a `Receipt`'s `already`, `grant_repo`, `revoke_repo` and `remove_team_member` read what's there first.
 
 `project:KEY` gives access to every repository in the project, now and later.
 
@@ -149,6 +151,7 @@ What each built-in provider supports, as `Provider::capabilities()` and `jit:cap
 | `repositories` | `GET /orgs/{org}/repos` | `GET /groups/:id/projects` | `GET /repositories/{workspace}` |
 | `projects` | Unsupported | Unsupported: its projects are `repositories` | `GET /workspaces/{workspace}/projects` |
 | `all_repositories` | Unsupported | `GET /projects?membership=true` | Unsupported |
+| `find_repository` | Unsupported | `GET /projects/:id` | Unsupported |
 | `all_groups` | Unsupported | `GET /groups` | Unsupported |
 | `add_member` (with a date) | Unsupported | `POST`, or `PUT` when present, `/groups/:id/members` | Unsupported |
 | `grant_repo_until` | Unsupported | As `grant_repo`, with `expires_at` | Unsupported |
@@ -179,7 +182,11 @@ What each built-in provider supports, as `Provider::capabilities()` and `jit:cap
 | `Admin` | `admin` | Owner (50) | `admin` |
 | Native | `moderate`, or a custom repository role's name | `minimal_access` (5), `guest` (10), `planner` (15), `security_manager` (25), a number, or a custom role as `developer:7` | `create-repo` on a project |
 
-Reading levels back gives the shared permission they map from, so GitLab's Reporter reads as `Read`, and Bitbucket's `write` as `Write`. GitHub's `read` and `write` read as `Read` and `Write`. GitLab ranks its native levels, so a Security Manager already has `Read`, and GitHub ranks its built-in `moderate` role between `Triage` and `Write`, so a writer can moderate already, and a grant of `moderate` to someone with `triage` puts `triage` back when it ends.
+Reading levels back gives the shared permission they map from, so GitLab's Reporter reads as `Read`, and Bitbucket's `write` as `Write`. GitHub's `read` and `write` read as `Read` and `Write`. GitLab ranks its native levels, so a Security Manager already has `Read`, and GitHub ranks its built-in `moderate` role between `Triage` and `Write`, so a writer can moderate already, and a grant of `moderate` to someone with `triage` puts `triage` back when it ends. A GitHub custom role's name doesn't say which role it adds to, so only `Admin` covers it, and it covers only `Read`: a grant of one to an admin, or of `Read` to someone who holds one, changes nothing.
+
+Before a direct change, `provider.check_not_lowering(&held, &wanted)?` fails with `Error::Invalid` unless `wanted` covers `held`. It's stricter than `Jit::grant`, which may replace what it can't compare, as it puts it back.
+
+A change answers a `Receipt` with the provider's `request_id`, the `id` of what it created, and `already`, `true` when it was so before and nothing changed.
 
 A team grant makes its user a team maintainer for `Maintain` and `Admin`, and a member otherwise. On GitLab, a subgroup's member has Developer (30) and a maintainer Maintainer (40). Inviting with `Admin` makes a GitHub organization owner, and a GitLab invitation takes the role's access level.
 
@@ -190,6 +197,7 @@ What a `Provider` can say about its host, besides the operations. Each has a def
 | Method | Says | Default |
 | --- | --- | --- |
 | `covers(held, wanted)` | Whether one permission gives all another does | The shared permissions' order |
+| `check_not_lowering(held, wanted)` | Refuses a direct grant that wouldn't give all they hold, for callers to check before `grant_repo` | `covers(wanted, held)` |
 | `parse_permission(name)` | The permission a name means, so that approval rules see a shared one | The shared names, or `Native` |
 | `host()` | Which host it is, so that grants of the same access overlap | `name()` |
 | `identify(org, named)` | The lasting ID of a repository, team or subject | None, so names are used |
@@ -254,7 +262,7 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 | `assert_sent(\|call\| ..)` | Panics unless a call matches |
 | `assert_nothing_sent()` | Panics if any was made |
 
-It remembers repository access, team members, teams and invitations. `members` lists nobody, and lists of repositories, projects and groups are empty. `find_user` finds a user whose username is the address, no invitation has failed, there are no custom roles, `rotate_token` answers `fake-token`, `health` is healthy, and `repo_invitation` is `Accepted` when the user has access, `Cancelled` when not.
+It remembers repository access, team members, teams and invitations. `members` lists nobody, and lists of repositories, projects and groups are empty, and `find_repository` finds none. A `Receipt`'s `already` follows what it remembers. `assert_forgotten(credentials)` checks that `Jit::forget` was called with them. `find_user` finds a user whose username is the address, no invitation has failed, there are no custom roles, `rotate_token` answers `fake-token`, `health` is healthy, and `repo_invitation` is `Accepted` when the user has access, `Cancelled` when not.
 
 ## Live tests
 

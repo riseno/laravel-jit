@@ -18,6 +18,15 @@ Unreleased. The first release, for `laravel-rust` 0.5.0.
 - `failed_invitations` on GitHub; GitLab project invitations with `invite_to_repo`, and `invite_until`; `repo_invitations` and `cancel_repo_invitation`.
 - Custom roles: `custom_roles` and `role_permissions` on GitHub and GitLab. GitLab's are written `developer:7`, read back, granted and put back. A grant of one that would lower someone's GitLab role is refused, which `Provider::lowers` decides.
 - `rotate_token` for GitLab personal and group access tokens, sent once, and refused on a provider that rotated its token already.
+- GitLab's `find_repository` looks a project up by its ID.
+- `Member::name` is what to show: a GitLab name, a Bitbucket nickname, a GitHub login.
+- `Provider::check_not_lowering` refuses a direct grant that would lower someone. On GitHub, `Admin` covers a custom role, and a custom role covers `Read`.
+- `Receipt::already` says a change was so before.
+- `role_permissions` answers `RolePermissions`, which keeps GitHub's one list when the other fails.
+- GitHub's secondary rate limit is `Error::RateLimited` with when to try again, not `Forbidden`.
+- `find_user` finds a gitlab.com group's enterprise users by their private address, when `org` names the group.
+- `Jit::forget` is recorded by the fake, for `assert_forgotten`. Applications must call it when a tenant disconnects.
+- A Bitbucket workspace access token for permissions is untested against the live API.
 - A revoke the host refuses is tried again by the scheduler, for a grant without an expiry too.
 - `Jit::extend_grant` moves only a grant that needed no approval. For one that did, request a new grant, which is approved anew.
 

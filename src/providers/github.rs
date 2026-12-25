@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 
 use crate::http::{self, Tokens};
 use crate::{
-    CustomRole, Error, Health, Invitation, InvitationStatus, Invitee, Member, Named, Operation,
-    Page, Permission, Provider, Receipt, RepoAccess, Repository, Result, RolePermission, Subject,
-    Team, TeamRole, TeamSpec,
+    CustomRole, Error, FailedList, Health, Invitation, InvitationStatus, Invitee, Member, Named,
+    Operation, Page, Permission, Provider, Receipt, RepoAccess, Repository, Result, RolePermission,
+    RolePermissions, Subject, Team, TeamRole, TeamSpec,
 };
 
 const NAME: &str = "github";
@@ -213,7 +213,7 @@ impl GitHub {
     }
 
     /// Where a permission ranks on GitHub: the shared levels, with `moderate` between triage and
-    /// write. A custom role doesn't rank.
+    /// write. A custom role doesn't rank, as its name doesn't say which role it adds to.
     fn rank(permission: &Permission) -> Option<u8> {
         match permission {
             Permission::Native(role) if role == "moderate" => Some(25),
@@ -453,6 +453,22 @@ impl GitHub {
         http::json(NAME, self.api(org, Method::GET, path, parameters).await?).await
     }
 
+    /// The user's role in the team, or their invitation to it, and `None` when they're not in it.
+    async fn team_role(&self, org: &str, team: &str, user: &str) -> Result<Option<String>> {
+        let membership = self
+            .get(
+                org,
+                "/orgs/{org}/teams/{team}/memberships/{user}",
+                &[("org", org), ("team", team), ("user", user)],
+            )
+            .await;
+        match membership {
+            Ok(membership) => Ok(membership["role"].as_str().map(str::to_owned)),
+            Err(error) if error.is_status(404) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn still_has(&self, org: &str, repo: &str, subject: &Subject) -> Result<bool> {
         Ok(RepoAccess::lists(
             &self.repo_access(org, repo).await?,
@@ -581,7 +597,9 @@ impl Provider for GitHub {
     fn covers(&self, held: &Permission, wanted: &Permission) -> bool {
         match (Self::rank(held), Self::rank(wanted)) {
             (Some(held), Some(wanted)) => held >= wanted,
-            _ => held.covers(wanted),
+            // A custom role adds to Read, Triage, Write or Maintain, so Admin has all of it, and
+            // it has all of Read...
+            _ => held.covers(wanted) || *held == Permission::Admin || *wanted == Permission::Read,
         }
     }
 
@@ -753,21 +771,34 @@ impl Provider for GitHub {
             .collect())
     }
 
-    async fn role_permissions(&self, org: &str) -> Result<Vec<RolePermission>> {
-        let mut permissions = Vec::new();
+    async fn role_permissions(&self, org: &str) -> Result<RolePermissions> {
+        let mut found = RolePermissions::default();
         for (path, organization) in [
             ("/orgs/{org}/repository-fine-grained-permissions", false),
             ("/orgs/{org}/organization-fine-grained-permissions", true),
         ] {
             let request = self.api(org, Method::GET, path, &[("org", org)]).await?;
-            let found: Vec<Value> = http::json(NAME, request).await?;
-            permissions.extend(found.iter().map(|permission| RolePermission {
-                name: http::text(&permission["name"]),
-                description: http::optional(&permission["description"]),
-                organization,
-            }));
+            match http::json::<Vec<Value>>(NAME, request).await {
+                Ok(listed) => found
+                    .items
+                    .extend(listed.iter().map(|permission| RolePermission {
+                        name: http::text(&permission["name"]),
+                        description: http::optional(&permission["description"]),
+                        organization,
+                    })),
+                Err(error) => match found.failed.take() {
+                    // Neither could be read...
+                    Some(first) => return Err(first.error),
+                    None => {
+                        found.failed = Some(FailedList {
+                            organization,
+                            error,
+                        });
+                    }
+                },
+            }
         }
-        Ok(permissions)
+        Ok(found)
     }
 
     async fn repositories(&self, org: &str, cursor: Option<&str>) -> Result<Page<Repository>> {
@@ -814,6 +845,7 @@ impl Provider for GitHub {
             {
                 return Ok(Some(Member {
                     id: http::text(&profile["id"]),
+                    name: Some(login.clone()),
                     username: login,
                     role: None,
                 }));
@@ -861,6 +893,7 @@ impl Provider for GitHub {
             .map(|member| Member {
                 id: http::text(&member["id"]),
                 username: http::text(&member["login"]),
+                name: http::optional(&member["login"]),
                 role: None,
             })
             .collect())
@@ -970,6 +1003,7 @@ impl Provider for GitHub {
                     .map(|member| Member {
                         id: http::text(&member["id"]),
                         username: http::text(&member["login"]),
+                        name: http::optional(&member["login"]),
                         role: Some(role.to_string()),
                     }),
             );
@@ -1002,6 +1036,7 @@ impl Provider for GitHub {
                 )));
             }
         }
+        let had = self.team_role(org, slug, user).await;
         let request = self
             .api(
                 org,
@@ -1012,10 +1047,14 @@ impl Provider for GitHub {
             .await?
             .json(json!({ "role": role.to_string() }));
         let response = http::send(NAME, request).await?;
-        Ok(http::receipt(&response, None))
+        Ok(Receipt {
+            already: had.is_ok_and(|had| had.is_some_and(|had| had == role.to_string())),
+            ..http::receipt(&response, None)
+        })
     }
 
     async fn remove_team_member(&self, org: &str, slug: &str, user: &str) -> Result<Receipt> {
+        let had = self.team_role(org, slug, user).await;
         let request = self
             .api(
                 org,
@@ -1024,10 +1063,12 @@ impl Provider for GitHub {
                 &[("org", org), ("team", slug), ("user", user)],
             )
             .await?;
-        http::gone(http::send(NAME, request).await, async {
+        let mut receipt = http::gone(http::send(NAME, request).await, async {
             Ok(Member::lists(&self.team_members(org, slug).await?, user))
         })
-        .await
+        .await?;
+        receipt.already |= had.is_ok_and(|had| had.is_none());
+        Ok(receipt)
     }
 
     /// Direct collaborators and teams. GitHub reports a collaborator's highest role from every
@@ -1084,20 +1125,31 @@ impl Provider for GitHub {
                 ],
             ),
         };
+        let had = self.repo_access(org, repo).await;
+        let native = Self::to_native(permission);
         let request = self
             .api(org, Method::PUT, path, &parameters)
             .await?
-            .json(json!({ "permission": Self::to_native(permission) }));
+            .json(json!({ "permission": &native }));
         let response = http::send(NAME, request).await?;
         let invitation = (response.status == 201)
             .then(|| http::decode::<Value>(NAME, &response).map(|body| http::text(&body["id"])))
             .transpose()?;
-        Ok(http::receipt(&response, invitation))
+        let already = invitation.is_none()
+            && had.is_ok_and(|had| {
+                RepoAccess::of(&had, subject) == Some(&Self::from_native(&native))
+            });
+        Ok(Receipt {
+            already,
+            ..http::receipt(&response, invitation)
+        })
     }
 
     /// Removing a user also withdraws the repository invitations they haven't accepted, first, so
     /// one they accept meanwhile is removed as access.
     async fn revoke_repo(&self, org: &str, repo: &str, subject: &Subject) -> Result<Receipt> {
+        let had = self.repo_access(org, repo).await;
+        let unlisted = had.is_ok_and(|had| !RepoAccess::lists(&had, subject));
         let user = match subject {
             Subject::Team(team) => {
                 let request = self
@@ -1108,20 +1160,24 @@ impl Provider for GitHub {
                         &[("org", org), ("team", team), ("owner", org), ("repo", repo)],
                     )
                     .await?;
-                return http::gone(
+                let mut receipt = http::gone(
                     http::send(NAME, request).await,
                     self.still_has(org, repo, subject),
                 )
-                .await;
+                .await?;
+                receipt.already |= unlisted;
+                return Ok(receipt);
             }
             Subject::User(user) => user,
         };
+        let mut invited = false;
         let invitations = self.pending_repo_invitations(org, repo).await?;
         for invitation in invitations.iter().filter(|invitation| {
             invitation["invitee"]["login"]
                 .as_str()
                 .is_some_and(|login| login.eq_ignore_ascii_case(user))
         }) {
+            invited = true;
             let id = http::text(&invitation["id"]);
             let request = self
                 .api(
@@ -1143,11 +1199,13 @@ impl Provider for GitHub {
                 &[("owner", org), ("repo", repo), ("user", user)],
             )
             .await?;
-        http::gone(
+        let mut receipt = http::gone(
             http::send(NAME, request).await,
             self.still_has(org, repo, subject),
         )
-        .await
+        .await?;
+        receipt.already = !invited && (receipt.already || unlisted);
+        Ok(receipt)
     }
 
     async fn effective_access(

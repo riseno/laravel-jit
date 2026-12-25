@@ -542,6 +542,7 @@ async fn github_supports_all_but_what_it_lacks(_app: Application) {
         [
             Operation::Projects,
             Operation::AllRepositories,
+            Operation::FindRepository,
             Operation::AllGroups,
             Operation::AddMember,
             Operation::GrantRepoUntil,
@@ -735,6 +736,8 @@ async fn moderate_ranks_between_triage_and_write(app: Application) {
         .with(
             "api.github.com/repos/acme/api/collaborators?*",
             client::sequence()
+                // Two grants' plans, and the read before the change...
+                .push(direct("triage"))
                 .push(direct("triage"))
                 .push(direct("triage"))
                 .push(direct("moderate")),
