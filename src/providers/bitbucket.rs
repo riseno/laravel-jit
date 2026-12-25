@@ -312,6 +312,11 @@ fn member(user: &Value, id: &str) -> Member {
     }
 }
 
+/// Whether an API 1.0 group member is this account ID or `{UUID}`.
+fn is_user(member: &Value, user: &str) -> bool {
+    member["account_id"] == user || member["uuid"] == user
+}
+
 /// A repository's permission settings, or a project's for `project:KEY`.
 fn settings(workspace: &str, repo: &str) -> (String, Vec<(&'static str, String)>) {
     match repo.strip_prefix("project:") {
@@ -585,6 +590,7 @@ impl Provider for Bitbucket {
                 "`{user}` isn't a member of {workspace}: invite them in Bitbucket first"
             )));
         }
+        let had = self.group_members(workspace, group).await;
         let request = self
             .legacy(
                 Method::PUT,
@@ -595,7 +601,10 @@ impl Provider for Bitbucket {
             .redact_url()
             .json(json!({}));
         match http::send(NAME, request).await {
-            Ok(response) => Ok(http::receipt(&response, None)),
+            Ok(response) => Ok(Receipt {
+                already: had.is_ok_and(|had| had.iter().any(|member| is_user(member, user))),
+                ..http::receipt(&response, None)
+            }),
             // A member already...
             Err(error) if error.is_status(409) => Ok(http::unchanged()),
             Err(error) => Err(error),
@@ -608,7 +617,6 @@ impl Provider for Bitbucket {
         group: &str,
         user: &str,
     ) -> Result<Receipt> {
-        let is = |member: &Value| member["account_id"] == user || member["uuid"] == user;
         let had = self.group_members(workspace, group).await;
         let request = self
             .legacy(
@@ -619,10 +627,11 @@ impl Provider for Bitbucket {
             .await?
             .redact_url();
         let mut receipt = http::gone(http::send(NAME, request).await, async {
-            Ok(self.group_members(workspace, group).await?.iter().any(is))
+            let left = self.group_members(workspace, group).await?;
+            Ok(left.iter().any(|member| is_user(member, user)))
         })
         .await?;
-        receipt.already |= had.is_ok_and(|had| !had.iter().any(is));
+        receipt.already |= had.is_ok_and(|had| !had.iter().any(|member| is_user(member, user)));
         Ok(receipt)
     }
 

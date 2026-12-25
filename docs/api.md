@@ -99,7 +99,7 @@ BITBUCKET_TOKEN=
 
 Bitbucket documents only API tokens, which replaced app passwords, for reading and changing permissions. Give the token `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`, and `admin:project:bitbucket` for project permissions. An OAuth consumer trades its key and secret for an hour's access token through the client credentials grant, and its schema lists the `repository:admin` and `project:admin` scopes, but the permission endpoints' own descriptions name only API tokens. Bitbucket doesn't let access tokens read or change permissions at all. That's from its documentation: a workspace access token for permissions and grants is untested against the live API.
 
-A member's `name` is their Bitbucket nickname, or else their display name. For a `Receipt`'s `already`, `grant_repo`, `revoke_repo` and `remove_team_member` read what's there first.
+A member's `name` is their Bitbucket nickname, or else their display name. For a `Receipt`'s `already`, `grant_repo`, `revoke_repo`, `add_team_member` and `remove_team_member` read what's there first.
 
 `project:KEY` gives access to every repository in the project, now and later.
 
