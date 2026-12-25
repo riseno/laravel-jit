@@ -67,6 +67,14 @@ pub trait Provider: Send + Sync + 'static {
         held.covers(wanted)
     }
 
+    /// Whether giving `wanted` to someone who holds `held`, without covering it, takes some of
+    /// their access away. A grant is refused then. GitLab's custom roles can, on a base role
+    /// below theirs.
+    fn lowers(&self, held: &Permission, wanted: &Permission) -> bool {
+        let _ = (held, wanted);
+        false
+    }
+
     /// The permission this host's own name for a level means: the shared one when there is one, so
     /// GitLab's `owner` is [`Permission::Admin`]. A grant's permission goes through it before an
     /// approval rule sees it.

@@ -674,6 +674,12 @@ impl Provider for GitLab {
         }
     }
 
+    fn lowers(&self, held: &Permission, wanted: &Permission) -> bool {
+        // A plain role replaces theirs too, but only when it's higher, or `covers` says so...
+        Self::custom(wanted)
+            .is_some_and(|(base, _)| Self::to_native(held).is_ok_and(|held| held > base))
+    }
+
     fn parse_permission(&self, name: &str) -> Permission {
         let native = Permission::from(name);
         if let Some((level, id)) = Self::custom(&native) {

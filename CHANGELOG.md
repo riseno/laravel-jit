@@ -14,9 +14,9 @@ Unreleased. The first release, for `laravel-rust` 0.5.0.
 - GitLab memberships that GitLab ends: `add_member` and `grant_repo_until`.
 - Bitbucket group members, listed, added and removed through API 1.0.
 - Grants with no expiry, `GrantRequest::forever`, when `JIT_ALLOW_FOREVER` allows them. `Grant::expires_at` is an `Option`.
-- `Jit::revoke_and_remove` ends a grant by removing the access rather than putting back what was there.
+- `Jit::revoke_and_remove` ends a grant by removing the access rather than putting back what was there. It fails with a `409` for a grant that ended without removing it.
 - `failed_invitations` on GitHub; GitLab project invitations with `invite_to_repo`, and `invite_until`; `repo_invitations` and `cancel_repo_invitation`.
-- Custom roles: `custom_roles` and `role_permissions` on GitHub and GitLab. GitLab's are written `developer:7`, read back, granted and put back.
+- Custom roles: `custom_roles` and `role_permissions` on GitHub and GitLab. GitLab's are written `developer:7`, read back, granted and put back. A grant of one that would lower someone's GitLab role is refused, which `Provider::lowers` decides.
 - `rotate_token` for GitLab personal and group access tokens, sent once, and refused on a provider that rotated its token already.
 - A revoke the host refuses is tried again by the scheduler, for a grant without an expiry too.
 - `Jit::extend_grant` moves only a grant that needed no approval. For one that did, request a new grant, which is approved anew.

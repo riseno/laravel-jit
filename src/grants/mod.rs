@@ -618,9 +618,22 @@ impl Jit {
                 .as_deref()
                 .is_some_and(|level| covers(&*provider, &grant.target, level, &access))
         };
+        let enough = gives(&held);
+        if !enough
+            && let Some(held) = &held
+            && provider.lowers(
+                &provider.parse_permission(held),
+                &provider.parse_permission(&access),
+            )
+        {
+            return Err(Error::Invalid(format!(
+                "{} has `{held}` there, and `{access}` would give them less access until the grant ended: ask for a custom role on their role or a higher one",
+                grant.subject
+            )));
+        }
         Ok(Plan {
             preexisting: gives(&prior),
-            enough: gives(&held),
+            enough,
             now,
             held,
             prior,
@@ -1020,22 +1033,22 @@ impl Jit {
     /// End a grant early, as [`revoke`](Self::revoke) does, and remove the subject's direct
     /// access to the target rather than put back what they had before, even access the grant
     /// didn't give. What their other active grants there give stays. If the host refuses, later
-    /// tries remove it too. A pending grant is only withdrawn, and one that has ended is returned
-    /// as it is, with what they had before put back: [`Grant::remove_prior`] says whether this
-    /// removed it, which another server's expiry run may have come before. When it's `false` and
-    /// they are to have nothing, call [`Provider::revoke_repo`] or
-    /// [`Provider::remove_team_member`] through the grant's own connection.
+    /// tries remove it too. A pending grant is only withdrawn, and one that was removed already
+    /// is returned as it is.
     ///
     /// # Errors
     ///
-    /// As [`revoke`](Self::revoke) does.
+    /// As [`revoke`](Self::revoke) does, and with a `409` for a grant that ended any other way,
+    /// such as one another server's expiry run came to first: what they had before was put back.
+    /// When they are to have nothing, call [`Provider::revoke_repo`] or
+    /// [`Provider::remove_team_member`] through the grant's own connection.
     pub async fn revoke_and_remove(&self, id: i64, actor: &str) -> laravel::Result<Grant> {
         self.end_early(id, actor, true).await
     }
 
     async fn end_early(&self, id: i64, actor: &str, remove: bool) -> laravel::Result<Grant> {
         let grant = self.find_or_fail(id).await?;
-        match grant.status {
+        let ended = match grant.status {
             Status::Active | Status::Applying => {
                 let ended = locked(&grant, WAIT, || async {
                     if remove {
@@ -1045,8 +1058,8 @@ impl Jit {
                 })
                 .await?;
                 match ended {
-                    Some(ended) => Ok(ended?),
-                    None => self.find_or_fail(id).await,
+                    Some(ended) => ended?,
+                    None => self.find_or_fail(id).await?,
                 }
             }
             Status::Pending => {
@@ -1064,10 +1077,22 @@ impl Jit {
                         .after(Status::Revoked.to_string())
                         .record()
                         .await?;
+                    // It never gave anything, so there's nothing to have removed...
+                    return self.find_or_fail(id).await;
                 }
-                self.find_or_fail(id).await
+                self.find_or_fail(id).await?
             }
-            Status::Denied | Status::Expired | Status::Revoked | Status::Failed => Ok(grant),
+            Status::Denied | Status::Expired | Status::Revoked | Status::Failed => grant,
+        };
+        if remove && !ended.remove_prior && !ended.dry_run {
+            return Err(abort(
+                409,
+                format!(
+                    "Grant {id} is {}, and nothing was removed: if they are to have no access, take it away with the provider's revoke_repo or remove_team_member.",
+                    ended.status
+                ),
+            ));
         }
+        Ok(ended)
     }
 }

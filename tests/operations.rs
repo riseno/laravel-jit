@@ -939,6 +939,42 @@ async fn a_gitlab_custom_role_is_given_and_put_back(app: Application) {
 }
 
 #[laravel::test(app = common::create)]
+async fn a_gitlab_custom_role_never_lowers_someone(app: Application) {
+    let members = "/api/v4/projects/acme%2Fapi/members?per_page=100";
+    let jit = app.resolve::<Jit>().await;
+    for (level, role) in [(40, json!(null)), (40, json!({ "id": 3 }))] {
+        let http = host(&[
+            ("GET /api/v4/projects/acme%2Fapi", ok(json!({ "id": 3 }))),
+            (
+                "GET /api/v4/projects/3",
+                ok(json!({ "path_with_namespace": "acme/api" })),
+            ),
+            (
+                &format!("GET {members}"),
+                ok(
+                    json!([{ "id": 1, "username": "octocat", "access_level": level,
+                            "member_role": role }]),
+                ),
+            ),
+        ]);
+        let error = jit
+            .grant(
+                GrantRequest::new("gitlab", "acme")
+                    .repo("api")
+                    .user("1")
+                    .permission(Permission::Native("developer:7".into()))
+                    .reason("INC-1")
+                    .requester("taylor@example.com"),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("less access"), "{error}");
+        assert!(sent(&http).iter().all(|route| route.starts_with("GET")));
+        assert_eq!(jit.grants(&[]).await.unwrap()[0].status, Status::Failed);
+    }
+}
+
+#[laravel::test(app = common::create)]
 async fn a_custom_role_isnt_shared_with_a_group(_app: Application) {
     let http = host(&[("GET /api/v4/groups/sre", ok(json!({ "id": 8 })))]);
     let gitlab = provider("gitlab").await;

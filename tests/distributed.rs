@@ -301,7 +301,10 @@ async fn removing_while_others_expire_it_is_done_or_says_it_isnt() {
                     if i % 2 == 0 {
                         jit.expire().await.unwrap();
                     } else {
-                        jit.revoke_and_remove(1, "lead").await.unwrap();
+                        match jit.revoke_and_remove(1, "lead").await {
+                            Ok(grant) => assert!(grant.remove_prior),
+                            Err(error) => assert_eq!(error.status().as_u16(), 409, "{error}"),
+                        }
                     }
                 })
             })

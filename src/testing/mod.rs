@@ -252,6 +252,10 @@ impl Provider for Fake {
         self.real.covers(held, wanted)
     }
 
+    fn lowers(&self, held: &Permission, wanted: &Permission) -> bool {
+        self.real.lowers(held, wanted)
+    }
+
     async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {
         self.send_invitation(self.call(Operation::Invite, org), invitee, role)
     }

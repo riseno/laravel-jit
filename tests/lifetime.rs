@@ -201,6 +201,56 @@ async fn revoking_restores_and_removing_doesnt() {
 }
 
 #[laravel::test]
+async fn removing_a_grant_that_ended_already_is_a_conflict() {
+    let (app, host) = forever_app();
+    app.scope(async || {
+        let jit = app.resolve::<Jit>().await;
+        let grant = over(&host, &jit, Permission::Read, Permission::Write).await;
+        jit.revoke(grant.id, "taylor").await.unwrap();
+        let error = jit.revoke_and_remove(grant.id, "taylor").await;
+        let error = error.unwrap_err();
+        assert_eq!(error.status().as_u16(), 409, "{error}");
+        assert_eq!(access(&host).await, Some(Permission::Read));
+
+        // One that was removed already is as it was asked to be...
+        let grant = over(&host, &jit, Permission::Read, Permission::Write).await;
+        jit.revoke_and_remove(grant.id, "taylor").await.unwrap();
+        let again = jit.revoke_and_remove(grant.id, "taylor").await.unwrap();
+        assert!(again.remove_prior);
+    })
+    .await;
+}
+
+#[laravel::test(app = common::create)]
+async fn the_fake_refuses_the_same(app: Application) {
+    let jit = app.resolve::<Jit>().await;
+    let fake = jit.fake();
+    let request = || GrantRequest {
+        provider: "gitlab".into(),
+        ..request()
+    };
+    let grant = jit.grant(request()).await.unwrap();
+    jit.revoke(grant.id, "taylor").await.unwrap();
+    let error = jit.revoke_and_remove(grant.id, "taylor").await;
+    assert_eq!(error.unwrap_err().status().as_u16(), 409);
+
+    let gitlab = jit.provider("gitlab").unwrap();
+    gitlab
+        .grant_repo("acme", "api", &octocat(), &Permission::Maintain)
+        .await
+        .unwrap();
+    let before = fake.calls().len();
+    let custom = request().permission(Permission::Native("developer:7".into()));
+    let error = jit.grant(custom).await.unwrap_err();
+    assert!(error.to_string().contains("less access"), "{error}");
+    assert!(
+        fake.calls()[before..]
+            .iter()
+            .all(|call| call.operation != Operation::GrantRepo)
+    );
+}
+
+#[laravel::test]
 async fn removing_keeps_what_their_other_grants_give_and_nothing_before_them() {
     let (app, host) = forever_app();
     app.scope(async || {
