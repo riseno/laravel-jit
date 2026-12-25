@@ -69,6 +69,7 @@ impl Provider for Memory {
         let access = state.repos.entry(key(org, repo)).or_default();
         access.retain(|access| !access.subject.is(subject));
         access.push(RepoAccess {
+            id: None,
             subject: subject.clone(),
             permission: permission.clone(),
         });

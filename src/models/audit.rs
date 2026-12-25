@@ -4,6 +4,7 @@ use laravel::db::{self, FromRow, Values, col};
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::error::plain;
 use crate::{Grant, Jit};
 
 /// What happened, in the audit log.
@@ -167,7 +168,7 @@ impl Entry {
         Self(
             Values::new()
                 .set("action", action.as_str())
-                .set("actor", actor)
+                .set("actor", plain(actor, 255))
                 .set("provider", provider)
                 .set("org", org),
         )
@@ -186,7 +187,7 @@ impl Entry {
     }
 
     pub(crate) fn response(self, id: Option<String>) -> Self {
-        self.with("response_id", id)
+        self.with("response_id", id.map(|id| plain(&id, 255)))
     }
 
     pub(crate) fn dry_run(self, dry_run: bool) -> Self {

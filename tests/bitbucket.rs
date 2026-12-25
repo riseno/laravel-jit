@@ -147,7 +147,7 @@ async fn repository_and_project_permissions(_app: Application) {
                 ok(json!({ "values": [{ "permission": "write", "group": { "slug": "developers" } }] })),
             ),
             (&repo_user, ok(json!({ "permission": "write" })).header("x-request-id", "bb-req-1")),
-            (&repo_user_delete, status(404)),
+            (&repo_user_delete, status(204)),
             (
                 "PUT /2.0/workspaces/acme/projects/CORE/permissions-config/groups/developers",
                 ok(json!({ "permission": "create-repo" })),
@@ -191,7 +191,6 @@ async fn repository_and_project_permissions(_app: Application) {
         .grant_repo("acme", "api", &taylor, &Permission::Write)
         .await
         .unwrap();
-    // ...and removing what's gone isn't an error.
     bitbucket.revoke_repo("acme", "api", &taylor).await.unwrap();
 
     bitbucket
@@ -373,7 +372,8 @@ async fn granting_a_permission_again_changes_nothing(app: Application) {
     app.travel(2.hours());
     assert_eq!(jit.expire().await.unwrap().expired.len(), 3);
     assert_eq!(*held.lock().unwrap(), None);
-    // One change to give `web` and one to take it away, and none to `api`...
+    // One change to give `web`, one for each grant that ends to take it away, and none to
+    // `api`...
     let changes: Vec<String> = sent(&http)
         .into_iter()
         .filter(|route| !route.starts_with("GET "))
@@ -389,6 +389,7 @@ async fn granting_a_permission_again_changes_nothing(app: Application) {
         changes,
         [
             "PUT /2.0/repositories/acme/web",
+            "DELETE /2.0/repositories/acme/web",
             "DELETE /2.0/repositories/acme/web"
         ]
     );

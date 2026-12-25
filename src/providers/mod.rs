@@ -66,6 +66,60 @@ pub trait Provider: Send + Sync + 'static {
         held.covers(wanted)
     }
 
+    /// The permission this host's own name for a level means: the shared one when there is one, so
+    /// GitLab's `owner` is [`Permission::Admin`]. A grant's permission goes through it before an
+    /// approval rule sees it.
+    fn parse_permission(&self, name: &str) -> Permission {
+        name.into()
+    }
+
+    /// The host this talks to, such as its API's address. Grants on the same host share what
+    /// their subject had before, whichever connection or registered name they go through.
+    fn host(&self) -> &str {
+        self.name()
+    }
+
+    /// The host's lasting ID for something a grant names, which a rename doesn't change, or `None`
+    /// when names never change there. A grant keeps it, so whoever it's for can't outlive it by
+    /// renaming their account, and [`current_name`](Self::current_name) finds them again:
+    ///
+    /// ```
+    /// use laravel_jit::{Named, Operation, Provider, Result, Subject, async_trait};
+    ///
+    /// struct Gitea;
+    ///
+    /// #[async_trait]
+    /// impl Provider for Gitea {
+    ///     # fn name(&self) -> &str { "gitea" }
+    ///     # fn capabilities(&self) -> &[Operation] { &[] }
+    ///     async fn identify(&self, _org: &str, named: &Named) -> Result<Option<String>> {
+    ///         Ok(match named {
+    ///             Named::Subject(Subject::User(login)) => Some(self.user_id(login).await?),
+    ///             _ => None,
+    ///         })
+    ///     }
+    ///
+    ///     async fn current_name(&self, _org: &str, _named: &Named, id: &str) -> Result<String> {
+    ///         self.login_of(id).await
+    ///     }
+    /// }
+    /// # impl Gitea {
+    /// #     async fn user_id(&self, _: &str) -> Result<String> { Ok(String::new()) }
+    /// #     async fn login_of(&self, _: &str) -> Result<String> { Ok(String::new()) }
+    /// # }
+    /// ```
+    async fn identify(&self, org: &str, named: &Named) -> Result<Option<String>> {
+        let _ = (org, named);
+        Ok(None)
+    }
+
+    /// What the other methods call something now, by the ID [`identify`](Self::identify) gave,
+    /// where `named` has its name as the grant was asked for.
+    async fn current_name(&self, org: &str, named: &Named, id: &str) -> Result<String> {
+        let _ = (org, id);
+        Ok(named.name().to_owned())
+    }
+
     /// Invite someone to the organization with a role: [`Permission::Admin`] makes them an owner.
     async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {
         let _ = (org, invitee, role);
@@ -185,6 +239,28 @@ pub trait Provider: Send + Sync + 'static {
         Error::Unsupported {
             provider: self.name().to_owned(),
             operation,
+        }
+    }
+}
+
+/// Something a grant names, whose lasting ID [`Provider::identify`] looks up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Named {
+    /// A repository of the organization.
+    Repo(String),
+    /// A team of the organization, whose membership is granted.
+    Team(String),
+    /// Who access is for.
+    Subject(Subject),
+}
+
+impl Named {
+    /// Its name, as the grant was asked for.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Repo(name) | Self::Team(name) => name,
+            Self::Subject(subject) => subject.name(),
         }
     }
 }
@@ -409,8 +485,32 @@ impl fmt::Display for Subject {
 /// A user's or team's direct permission on a repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoAccess {
+    /// The host's lasting ID for the subject, as [`Provider::identify`] gives it, when it has one.
+    pub id: Option<String>,
     pub subject: Subject,
     pub permission: Permission,
+}
+
+#[cfg(any(feature = "github", feature = "bitbucket"))]
+impl RepoAccess {
+    /// Whether `access` lists the subject, by their name or ID.
+    pub(crate) fn lists(access: &[Self], subject: &Subject) -> bool {
+        access.iter().any(|access| {
+            access.subject.is(subject)
+                || (access.subject.kind() == subject.kind()
+                    && access.id.as_deref() == Some(subject.name()))
+        })
+    }
+}
+
+#[cfg(feature = "github")]
+impl Member {
+    /// Whether `members` lists the user, by their username or ID.
+    pub(crate) fn lists(members: &[Self], user: &str) -> bool {
+        members
+            .iter()
+            .any(|member| member.username.eq_ignore_ascii_case(user) || member.id == user)
+    }
 }
 
 /// What a provider said about a change it made.

@@ -182,6 +182,14 @@ impl Provider for Fake {
         self.real.capabilities()
     }
 
+    fn parse_permission(&self, name: &str) -> Permission {
+        self.real.parse_permission(name)
+    }
+
+    fn host(&self) -> &str {
+        self.real.host()
+    }
+
     fn covers(&self, held: &Permission, wanted: &Permission) -> bool {
         self.real.covers(held, wanted)
     }
@@ -326,6 +334,7 @@ impl Provider for Fake {
         let access = state.repos.entry(self.key(org, repo)).or_default();
         access.retain(|access| !access.subject.is(subject));
         access.push(RepoAccess {
+            id: None,
             subject: subject.clone(),
             permission: permission.clone(),
         });

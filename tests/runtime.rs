@@ -131,7 +131,9 @@ async fn incomplete_credentials_are_refused_and_never_filled_from_the_environmen
 
     let error = refusal(jit.build(GitHubConfig::app(7, "-----BEGIN nothing", " ")));
     assert!(
-        error.to_string().contains("installation ID is blank"),
+        error
+            .to_string()
+            .contains("installation ID is missing or blank"),
         "{error}"
     );
 
@@ -280,7 +282,7 @@ fn gitlab() -> client::HttpFake {
         } else if request.url().contains("/members") {
             ok(json!([]))
         } else {
-            ok(json!({ "shared_with_groups": [] }))
+            ok(json!({ "id": 3, "path_with_namespace": "acme/api", "shared_with_groups": [] }))
         }
     })
 }

@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::http::{self, Tokens};
 use crate::{
-    Error, Invitation, Invitee, Member, Operation, Permission, Provider, Receipt, RepoAccess,
-    Result, Subject, Team, TeamRole, TeamSpec,
+    Error, Invitation, Invitee, Member, Named, Operation, Permission, Provider, Receipt,
+    RepoAccess, Result, Subject, Team, TeamRole, TeamSpec,
 };
 
 const NAME: &str = "github";
@@ -275,7 +275,7 @@ impl GitHub {
             token: String,
             expires_at: Timestamp,
         }
-        let issued: Issued = http::token(
+        let issued: Issued = http::json(
             NAME,
             self.request(
                 &jwt,
@@ -291,14 +291,45 @@ impl GitHub {
         Ok(issued.token)
     }
 
+    async fn get(&self, org: &str, path: &str, parameters: &[(&str, &str)]) -> Result<Value> {
+        http::json(NAME, self.api(org, Method::GET, path, parameters).await?).await
+    }
+
+    async fn still_has(&self, org: &str, repo: &str, subject: &Subject) -> Result<bool> {
+        Ok(RepoAccess::lists(
+            &self.repo_access(org, repo).await?,
+            subject,
+        ))
+    }
+
     async fn user_id(&self, org: &str, login: &str) -> Result<Value> {
-        let user: Value = http::json(
-            NAME,
-            self.api(org, Method::GET, "/users/{login}", &[("login", login)])
-                .await?,
-        )
-        .await?;
+        let user = self.get(org, "/users/{login}", &[("login", login)]).await?;
         Ok(user["id"].clone())
+    }
+
+    /// What GitHub knows by this name now, which may not be what had it before.
+    async fn look_up(&self, org: &str, named: &Named) -> Result<Value> {
+        match named {
+            Named::Repo(repo) => {
+                self.get(
+                    org,
+                    "/repos/{owner}/{repo}",
+                    &[("owner", org), ("repo", repo)],
+                )
+                .await
+            }
+            Named::Team(team) | Named::Subject(Subject::Team(team)) => {
+                self.get(
+                    org,
+                    "/orgs/{org}/teams/{team}",
+                    &[("org", org), ("team", team)],
+                )
+                .await
+            }
+            Named::Subject(Subject::User(login)) => {
+                self.get(org, "/users/{login}", &[("login", login)]).await
+            }
+        }
     }
 }
 
@@ -395,6 +426,58 @@ impl Provider for GitHub {
         }
     }
 
+    fn parse_permission(&self, name: &str) -> Permission {
+        Self::from_native(name)
+    }
+
+    fn host(&self) -> &str {
+        &self.url
+    }
+
+    async fn identify(&self, org: &str, named: &Named) -> Result<Option<String>> {
+        http::id(NAME, &self.look_up(org, named).await?).map(Some)
+    }
+
+    async fn current_name(&self, org: &str, named: &Named, id: &str) -> Result<String> {
+        if let Named::Subject(Subject::User(_)) = named {
+            let user = self.get(org, "/user/{id}", &[("id", id)]).await?;
+            return Ok(http::text(&user["login"]));
+        }
+        let field = if matches!(named, Named::Repo(_)) {
+            "name"
+        } else {
+            "slug"
+        };
+        match self.look_up(org, named).await {
+            Ok(found) if http::id(NAME, &found)? == id => return Ok(http::text(&found[field])),
+            // Another has the name now, or none has...
+            Ok(_) => {}
+            Err(error) if error.is_status(404) || error.is_status(301) => {}
+            Err(error) => return Err(error),
+        }
+        let moved = || {
+            Error::Invalid(format!(
+                "`{}` isn't in {org} under any name the credentials can see",
+                named.name()
+            ))
+        };
+        if let Named::Repo(_) = named {
+            // Where GitHub redirects a renamed repository's requests to.
+            let repo = self.get(org, "/repositories/{id}", &[("id", id)]).await?;
+            return if http::text(&repo["owner"]["login"]).eq_ignore_ascii_case(org) {
+                Ok(http::text(&repo["name"]))
+            } else {
+                Err(moved())
+            };
+        }
+        self.teams(org)
+            .await?
+            .into_iter()
+            .find(|team| team.id == id)
+            .map(|team| team.slug)
+            .ok_or_else(moved)
+    }
+
     async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {
         let role = match role {
             Permission::Admin => "admin",
@@ -444,7 +527,10 @@ impl Provider for GitHub {
                 &[("org", org), ("user", user)],
             )
             .await?;
-        http::gone(http::send(NAME, request).await)
+        http::gone(http::send(NAME, request).await, async {
+            Ok(Member::lists(&self.members(org).await?, user))
+        })
+        .await
     }
 
     async fn members(&self, org: &str) -> Result<Vec<Member>> {
@@ -480,7 +566,13 @@ impl Provider for GitHub {
                 &[("org", org), ("invitation", invitation)],
             )
             .await?;
-        http::gone(http::send(NAME, request).await)
+        http::gone(http::send(NAME, request).await, async {
+            let pending = self.pending_invitations(org).await?;
+            Ok(pending
+                .iter()
+                .any(|pending| pending.id.as_deref() == Some(invitation)))
+        })
+        .await
     }
 
     async fn teams(&self, org: &str) -> Result<Vec<Team>> {
@@ -494,20 +586,7 @@ impl Provider for GitHub {
     /// its slug.
     async fn create_team(&self, org: &str, spec: &TeamSpec) -> Result<Team> {
         let parent = match &spec.parent {
-            Some(parent) => {
-                let found: Value = http::json(
-                    NAME,
-                    self.api(
-                        org,
-                        Method::GET,
-                        "/orgs/{org}/teams/{team}",
-                        &[("org", org), ("team", parent)],
-                    )
-                    .await?,
-                )
-                .await?;
-                found["id"].clone()
-            }
+            Some(parent) => self.look_up(org, &Named::Team(parent.clone())).await?["id"].clone(),
             None => Value::Null,
         };
         let request = self
@@ -546,7 +625,10 @@ impl Provider for GitHub {
                 &[("org", org), ("team", slug)],
             )
             .await?;
-        http::gone(http::send(NAME, request).await)
+        http::gone(http::send(NAME, request).await, async {
+            Ok(self.teams(org).await?.iter().any(|team| team.slug == slug))
+        })
+        .await
     }
 
     /// The team's direct members, maintainers first. Members who belong through a child team
@@ -576,6 +658,8 @@ impl Provider for GitHub {
         Ok(members)
     }
 
+    /// Only a member of the organization: GitHub would invite anyone else to all of it, and
+    /// leaving the team wouldn't take that back. [`invite`](Provider::invite) them first.
     async fn add_team_member(
         &self,
         org: &str,
@@ -583,6 +667,22 @@ impl Provider for GitHub {
         user: &str,
         role: TeamRole,
     ) -> Result<Receipt> {
+        let membership = self
+            .get(
+                org,
+                "/orgs/{org}/memberships/{user}",
+                &[("org", org), ("user", user)],
+            )
+            .await;
+        match membership {
+            Ok(membership) if membership["state"] == "active" => {}
+            Err(error) if !error.is_status(404) => return Err(error),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "`{user}` isn't a member of {org}, and adding them to a team would invite them to all of it: use `invite` first"
+                )));
+            }
+        }
         let request = self
             .api(
                 org,
@@ -605,7 +705,10 @@ impl Provider for GitHub {
                 &[("org", org), ("team", slug), ("user", user)],
             )
             .await?;
-        http::gone(http::send(NAME, request).await)
+        http::gone(http::send(NAME, request).await, async {
+            Ok(Member::lists(&self.team_members(org, slug).await?, user))
+        })
+        .await
     }
 
     /// Direct collaborators and teams. GitHub reports a collaborator's highest role from every
@@ -626,10 +729,12 @@ impl Provider for GitHub {
         Ok(users
             .iter()
             .map(|user| RepoAccess {
+                id: Some(http::text(&user["id"])),
                 subject: Subject::User(http::text(&user["login"])),
                 permission: Self::from_native(&http::text(&user["role_name"])),
             })
             .chain(teams.iter().map(|team| RepoAccess {
+                id: Some(http::text(&team["id"])),
                 subject: Subject::Team(http::text(&team["slug"])),
                 permission: Self::from_native(&http::text(&team["permission"])),
             }))
@@ -665,13 +770,14 @@ impl Provider for GitHub {
             .await?
             .json(json!({ "permission": Self::to_native(permission) }));
         let response = http::send(NAME, request).await?;
-        let invitation = (response.status() == 201)
+        let invitation = (response.status == 201)
             .then(|| http::decode::<Value>(NAME, &response).map(|body| http::text(&body["id"])))
             .transpose()?;
         Ok(http::receipt(&response, invitation))
     }
 
-    /// Removing a user also withdraws the repository invitations they haven't accepted.
+    /// Removing a user also withdraws the repository invitations they haven't accepted, first, so
+    /// one they accept meanwhile is removed as access.
     async fn revoke_repo(&self, org: &str, repo: &str, subject: &Subject) -> Result<Receipt> {
         let user = match subject {
             Subject::Team(team) => {
@@ -683,20 +789,14 @@ impl Provider for GitHub {
                         &[("org", org), ("team", team), ("owner", org), ("repo", repo)],
                     )
                     .await?;
-                return http::gone(http::send(NAME, request).await);
+                return http::gone(
+                    http::send(NAME, request).await,
+                    self.still_has(org, repo, subject),
+                )
+                .await;
             }
             Subject::User(user) => user,
         };
-        let request = self
-            .api(
-                org,
-                Method::DELETE,
-                "/repos/{owner}/{repo}/collaborators/{user}",
-                &[("owner", org), ("repo", repo), ("user", user)],
-            )
-            .await?;
-        let receipt = http::gone(http::send(NAME, request).await)?;
-
         let invitations: Vec<Value> = self
             .list(
                 org,
@@ -719,10 +819,23 @@ impl Provider for GitHub {
                     &[("owner", org), ("repo", repo), ("invitation", &id)],
                 )
                 .await?;
-            http::gone(http::send(NAME, request).await)?;
+            // A `404` is one they accepted or it ran out, and what they have goes next...
+            http::gone(http::send(NAME, request).await, async { Ok(false) }).await?;
         }
 
-        Ok(receipt)
+        let request = self
+            .api(
+                org,
+                Method::DELETE,
+                "/repos/{owner}/{repo}/collaborators/{user}",
+                &[("owner", org), ("repo", repo), ("user", user)],
+            )
+            .await?;
+        http::gone(
+            http::send(NAME, request).await,
+            self.still_has(org, repo, subject),
+        )
+        .await
     }
 
     async fn effective_access(

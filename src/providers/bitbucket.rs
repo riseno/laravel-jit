@@ -8,8 +8,10 @@ use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::http::{self, Tokens};
-use crate::{Error, Member, Operation, Permission, Provider, Receipt, RepoAccess, Result, Subject};
+use crate::http::{self, Pager, Tokens};
+use crate::{
+    Error, Member, Named, Operation, Permission, Provider, Receipt, RepoAccess, Result, Subject,
+};
 
 const NAME: &str = "bitbucket";
 
@@ -201,7 +203,7 @@ impl Bitbucket {
             access_token: String,
             expires_in: i64,
         }
-        let issued: Issued = http::token(
+        let issued: Issued = http::json(
             NAME,
             client::post(TOKEN_URL)
                 .basic_auth(key, secret)
@@ -233,11 +235,12 @@ impl Bitbucket {
             .api(Method::GET, path, parameters)
             .await?
             .query([("pagelen", "100")]);
+        let mut pager = Pager::new(NAME, &request)?;
         loop {
             let page: Value = http::json(NAME, request).await?;
             values.extend(page["values"].as_array().cloned().unwrap_or_default());
             match page["next"].as_str() {
-                Some(next) => request = self.request(Method::GET, next).await?,
+                Some(next) => request = pager.follow(self.request(Method::GET, next).await?)?,
                 None => return Ok(values),
             }
         }
@@ -289,6 +292,46 @@ impl Provider for Bitbucket {
         Self::CAPABILITIES
     }
 
+    fn parse_permission(&self, name: &str) -> Permission {
+        Self::from_native(name)
+    }
+
+    fn host(&self) -> &str {
+        &self.url
+    }
+
+    /// A repository's `{UUID}`, which Bitbucket takes in place of its slug, and a user's account
+    /// ID, which a member's `{UUID}` is looked up for. A project's key and a group's slug are all
+    /// API 2.0 gives them.
+    async fn identify(&self, workspace: &str, named: &Named) -> Result<Option<String>> {
+        match named {
+            Named::Repo(repo) if !repo.starts_with("project:") => {
+                let request = self
+                    .api(
+                        Method::GET,
+                        "/repositories/{workspace}/{repo}",
+                        [("workspace", workspace), ("repo", repo)],
+                    )
+                    .await?;
+                let found: Value = http::json(NAME, request).await?;
+                Ok(found["uuid"].as_str().map(str::to_owned))
+            }
+            Named::Subject(Subject::User(user)) if user.starts_with('{') => self
+                .members(workspace)
+                .await?
+                .into_iter()
+                .find(|member| member.id == *user)
+                .map(|member| Some(member.username))
+                .ok_or_else(|| Error::Invalid(format!("`{user}` isn't in {workspace}"))),
+            Named::Subject(Subject::User(user)) => Ok(Some(user.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    async fn current_name(&self, _workspace: &str, _named: &Named, id: &str) -> Result<String> {
+        Ok(id.to_owned())
+    }
+
     /// The workspace's members, by account ID, with their UUIDs as IDs.
     async fn members(&self, workspace: &str) -> Result<Vec<Member>> {
         let members = self
@@ -315,10 +358,12 @@ impl Provider for Bitbucket {
         Ok(users
             .iter()
             .map(|setting| RepoAccess {
+                id: Some(http::text(&setting["user"]["account_id"])),
                 subject: Subject::User(http::text(&setting["user"]["account_id"])),
                 permission: Self::from_native(&http::text(&setting["permission"])),
             })
             .chain(groups.iter().map(|setting| RepoAccess {
+                id: None,
                 subject: Subject::Team(http::text(&setting["group"]["slug"])),
                 permission: Self::from_native(&http::text(&setting["permission"])),
             }))
@@ -350,7 +395,13 @@ impl Provider for Bitbucket {
             .api(Method::DELETE, &path, parameters)
             .await?
             .redact_url();
-        http::gone(http::send(NAME, request).await)
+        http::gone(http::send(NAME, request).await, async {
+            Ok(RepoAccess::lists(
+                &self.repo_access(workspace, repo).await?,
+                subject,
+            ))
+        })
+        .await
     }
 
     /// The highest permission from the user's own and their groups'. Bitbucket has it for
@@ -365,6 +416,9 @@ impl Provider for Bitbucket {
             return Err(Error::Invalid(
                 "Bitbucket reports effective access for repositories, not projects".to_owned(),
             ));
+        }
+        if user.contains(['"', '\\']) {
+            return Err(Error::Invalid(format!("Bitbucket has no user `{user}`")));
         }
         let field = if user.starts_with('{') {
             "uuid"

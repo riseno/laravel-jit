@@ -6,11 +6,13 @@
 #[path = "../../examples/jit-demo/memory.rs"]
 pub mod memory;
 
+pub mod host;
+
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::client::{self, FakeResponse, Request};
 use laravel::testing::prelude::*;
 use laravel_jit::{JitServiceProvider, Provider};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub use memory::Memory;
@@ -18,15 +20,30 @@ pub use memory::Memory;
 pub const GITHUB_TOKEN: &str = "ghp_test";
 pub const GITLAB_TOKEN: &str = "glpat-test";
 
+/// SQLite in memory, or the server `TEST_DATABASE_URL` names, as CI's PostgreSQL and MySQL jobs
+/// do, where each test borrows a copy of the database.
+pub fn database_url() -> String {
+    std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "sqlite::memory:".to_owned())
+}
+
 pub fn configure() -> ApplicationBuilder {
     configure_with(JitServiceProvider::new())
 }
 
 pub fn configure_with(provider: JitServiceProvider) -> ApplicationBuilder {
+    application(provider).refresh_database()
+}
+
+/// The app without a test transaction, for servers that share a database.
+pub fn configure_committed() -> ApplicationBuilder {
+    application(JitServiceProvider::new())
+}
+
+fn application(provider: JitServiceProvider) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
-            ("DATABASE_URL", "sqlite::memory:"),
+            ("DATABASE_URL", &*database_url()),
             ("GITHUB_TOKEN", GITHUB_TOKEN),
             ("GITLAB_URL", "https://gitlab.test"),
             ("GITLAB_TOKEN", GITLAB_TOKEN),
@@ -36,7 +53,6 @@ pub fn configure_with(provider: JitServiceProvider) -> ApplicationBuilder {
         .with_providers(move |providers| {
             providers.add(provider);
         })
-        .refresh_database()
 }
 
 pub fn create() -> Application {
@@ -78,8 +94,34 @@ pub fn route_of(request: &Request) -> String {
     format!("{} {path}", request.method())
 }
 
+/// What a host says a name or an ID is, for the lookups a grant makes: users and repositories
+/// are who their names say, with IDs from these lists.
+fn lookup(route: &str) -> Option<Value> {
+    const USERS: [&str; 3] = ["octocat", "pusher", "triager"];
+    const REPOS: [&str; 6] = ["api", "web", "docs", "ops", "lapsed", "app"];
+    let named = |names: &[&'static str], name: &str| {
+        let id = names.iter().position(|known| *known == name)?;
+        Some((id + 1, names[id]))
+    };
+    if let Some(repo) = route.strip_prefix("GET /2.0/repositories/acme/") {
+        return named(&REPOS, repo).map(|(_, name)| json!({ "uuid": name }));
+    }
+    if let Some(repo) = route.strip_prefix("GET /repos/acme/") {
+        return named(&REPOS, repo)
+            .map(|(id, name)| json!({ "id": id, "name": name, "owner": { "login": "acme" } }));
+    }
+    let (id, login) = if let Some(id) = route.strip_prefix("GET /user/") {
+        let id: usize = id.parse().ok()?;
+        (id, *USERS.get(id.checked_sub(1)?)?)
+    } else {
+        named(&USERS, route.strip_prefix("GET /users/")?)?
+    };
+    Some(json!({ "id": id, "login": login }))
+}
+
 /// Answer each request with the route that names it, as in `GET /orgs/acme/members?per_page=100`,
-/// and anything else with `599`, so a test sees a request it didn't expect.
+/// a lookup of a user or a repository with who or what it is, and anything else with `599`, so a
+/// test sees a request it didn't expect.
 pub fn routes(
     routes: &[(&str, FakeResponse)],
 ) -> impl Fn(&Request) -> FakeResponse + Send + Sync + use<> {
@@ -92,10 +134,9 @@ pub fn routes(
         routes
             .iter()
             .find(|(known, _)| *known == route)
-            .map_or_else(
-                || status(599).body(format!("no route for {route}")),
-                |(_, response)| response.clone(),
-            )
+            .map(|(_, response)| response.clone())
+            .or_else(|| lookup(&route).map(ok))
+            .unwrap_or_else(|| status(599).body(format!("no route for {route}")))
     }
 }
 

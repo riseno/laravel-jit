@@ -18,7 +18,7 @@ let gitlab = jit.build(GitLabConfig::token(tenant_token))?; // also GitHubConfig
 github.invite("acme", &Invitee::Email("taylor@example.com".into()), &Permission::Write).await?;
 github.members("acme").await?;
 github.create_team("acme", &TeamSpec::new("backend")).await?;
-gitlab.grant_repo("acme", "api", &Subject::Team("backend".into()), &Permission::Maintain).await?;
+gitlab.grant_repo("acme", "api", &Subject::Team("acme/backend".into()), &Permission::Maintain).await?;
 gitlab.effective_access("acme", "api", "octocat").await?;
 
 // Time-limited access, ended by the scheduler
@@ -63,7 +63,7 @@ Register the service provider in `src/app.rs`, then run `migrate`:
 })
 ```
 
-It registers the `Jit` manager in the container, the `jit:*` commands, the migrations, and a scheduled task that ends grants that have run out, every minute on one server.
+It registers the `Jit` manager in the container, the `jit:*` commands, the migrations, a cache store named `jit` for its locks, in the `jit_locks` table, and a scheduled task that ends grants that have run out, every minute.
 
 ## Providers
 
@@ -139,7 +139,7 @@ pub async fn members(jit: Inject<Jit>, tenant: Tenant) -> laravel::Result<()> {
 - Runtime credentials never fall back to the environment's. Incomplete ones fail at `build`.
 - A private key passed here must be the PEM. A file path is read only from `GITHUB_APP_PRIVATE_KEY`.
 - The `Debug` output of each config shows `[redacted]` for every secret.
-- `url` is where the secret is sent. Check any address a tenant gives you before you use it.
+- `url` is where the secret is sent, and your server connects to it. Check any address a tenant gives you before you use it, and refuse one inside your own network. Requests never follow a redirect or a next page to another host.
 - Bitbucket has replaced app passwords with API tokens, so there is no app password constructor.
 
 A grant goes through a tenant's credentials by naming its [connection](#grants-with-a-tenants-credentials).
@@ -169,13 +169,21 @@ pub async fn hotfix(jit: Inject<Jit>) -> laravel::Result<Grant> {
 }
 ```
 
+The permission is a shared one, or the host's own name for one of its levels. A native name for a shared level, such as GitLab's `owner` or `50`, is kept as the shared one, here `Admin`, so approval rules see what it gives.
+
 Use `.team("oncall")` instead of `.repo(..)` for team membership, `.subject(Subject::Team(..))` to give a team access to a repository, and `.expires_at(timestamp)` for a fixed expiry. Without either, a grant lasts `JIT_DEFAULT_DURATION`. It must end within `JIT_MAX_DURATION`, and needs a reason and a requester.
 
-Before applying a grant, the crate reads the subject's direct access to the target. When they already have what the grant gives, nothing changes, and nothing changes when it ends either. Otherwise the grant records what they had, and ending it puts that back, or removes their access when they had none. Access through the organization, a parent team or another team isn't touched.
+Before applying a grant, the crate reads the subject's direct access to the target. When they already have what the grant gives, nothing changes, and nothing changes when it ends either. Otherwise the grant records what they had, and ending it puts that back, or removes their access when they had none. Access through the organization, a parent team or another team isn't touched. If someone lowered or took away what the subject had while the grant ran, ending it doesn't give that back.
+
+A grant keeps the host's lasting IDs for its target and subject, so it still ends once either is renamed, and never touches whoever took the old name. Bitbucket has no such IDs for projects and groups. A repository that has left the organization can't be ended by its credentials: that grant stays active, and [alerts](#expiry-extension-and-revocation).
+
+On GitHub, a team grant is for members of the organization only: GitHub would invite anyone else to all of it, and leaving the team wouldn't undo that.
+
+`Admin` can outlast its grant. An administrator can add deploy keys, webhooks, tokens or other people, which ending their own access doesn't remove. Grant `Maintain` or less where that's enough, and have `Admin` wait for approval.
 
 Grants can overlap: two for the same subject on the same target share what the subject had before the first, and ending one leaves the strongest access the others still give. When a `write` grant ends while an `admin` one is active, the subject keeps `admin`, and when the `admin` one ends first, they drop to `write`, not to what they had before. Ending the last of them puts that back. The same goes for team roles.
 
-One change at a time applies or ends a subject's grants on a target, under a lock in the [cache](https://laravel.com/rust/docs/cache#atomic-locks), so a revoke and the expiry run at the same moment end the access once. A change waits up to 30 seconds for another, and fails with a `423` after that. Across servers, use a shared cache store, `database` or `redis`, as the scheduler's `on_one_runner` needs too.
+One change at a time applies or ends a subject's grants on a target, under a [lock](https://laravel.com/rust/docs/cache#atomic-locks) in the `jit_locks` table, so a revoke and the expiry run at the same moment, on any of your servers, end the access once, whatever your default cache store is. A change waits up to 30 seconds for another, and fails with a `423` after that.
 
 ### Grants with a tenant's credentials
 
@@ -206,7 +214,7 @@ jit.grant(
 ```
 
 - The grant and its audit entries keep the connection's name, never the credentials. Applying, approving, revoking, expiring and reconciling it all use them, and `jit:grant` takes `--connection`.
-- A connection never falls back to the environment's credentials, and grants of different connections don't share prior access. So don't connect one host's organization under two names, or beside the registered provider: ending a grant of one can remove or restore access the other counts on.
+- A connection never falls back to the environment's credentials. Grants of the same access on the same host overlap, as [above](#granting), whichever connection they go through.
 - The resolver runs in the scheduler too, outside any request, so it must find the connection from its name alone. When it fails, or the host refuses, only that connection's grants fail. A grant that can't be ended stays active and is tried again, as [below](#expiry-extension-and-revocation), and `reconcile` lists it as `unknown`.
 - When an application serves many tenants, check `grant.connection` belongs to the signed-in tenant before approving, revoking or showing a grant. Leave `JIT_APPROVERS` unset, as it emails one list about every tenant.
 - The `jit_*` tables are in the default database. With a database per tenant, call `grant` outside the tenant's, or the scheduler won't find it.
@@ -218,9 +226,11 @@ A grant waits as `pending` when `JIT_REQUIRE_APPROVAL=true`, or when a rule says
 ```rust
 providers.add(
     laravel_jit::JitServiceProvider::new()
-        .approval_when(|request| request.permission.covers(&laravel_jit::Permission::Maintain)),
+        .approval_when(|request| !laravel_jit::Permission::Write.covers(&request.permission)),
 );
 ```
+
+Here everything `Write` doesn't cover waits, which includes custom roles, whose names don't say what they give. Asking whether the request covers `Maintain` would let those through.
 
 `JIT_APPROVERS` get an email about each pending grant through Laravel's notifications. An approver approves or denies it through `Jit::approve` and `Jit::deny`, which check a [policy](https://laravel.com/rust/docs/authorization) method of your application's:
 
@@ -290,9 +300,11 @@ Application::configure().with_events(|events, _| {
 })
 ```
 
-Running it twice, even at once on two servers, ends nothing twice.
+Running it twice, even at once on two servers, ends nothing twice. Each connection's grants end apart from the others', so a host that's slow or down holds up only its own.
 
-`Jit::extend_grant(id, expires_at, actor)` moves a pending or active grant's expiry, within `JIT_MAX_DURATION` of now. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is.
+A grant is `applying` while the host is asked. When the host's answer is lost, the access is taken back at once and the grant is `failed`, or if that doesn't work either, the next runs try. When the server stops halfway, the grant ends when it runs out, or when you revoke it.
+
+`Jit::extend_grant(id, expires_at, actor)` moves a pending or active grant's expiry, within `JIT_MAX_DURATION` of now. `Jit::revoke(id, actor)` ends a grant early, or withdraws a pending one, and returns a grant that has ended already as it is. Neither asks a policy, and extending an approved grant doesn't ask for approval again, so authorize whoever calls them in your application.
 
 ### Dry runs
 
@@ -321,7 +333,7 @@ A listener's error is reported rather than returned, so it can't stop access fro
 
 ### Reconciling
 
-`Jit::reconcile`, and `jit:reconcile`, compare the grants with the providers. Each active grant's access should be there, and each grant that ended in the last 24 hours should have left what its subject had before. A grant stuck while it was being applied is drift too. `jit:reconcile` lists the drift and exits with `1` when there is any.
+`Jit::reconcile`, and `jit:reconcile`, compare the grants with the providers. Each active grant's access should be there, and each grant that ended in the last 24 hours should have left what its subject had before. A grant that's still being applied is drift too, and so is one whose host can't be asked, as `unknown`. `jit:reconcile` lists the drift and exits with `1` when there is any.
 
 ## Writing a provider
 
@@ -390,7 +402,7 @@ providers.add(laravel_jit::JitServiceProvider::new().extend("gitea", |config| Gi
 laravel::resolve::<laravel_jit::Jit>().await?.extend("gitea", gitea);
 ```
 
-A registration under `github`, `gitlab` or `bitbucket` replaces the built-in provider. A provider that implements `repo_access`, `grant_repo` and `revoke_repo` can take repository grants, and one that implements `team_members`, `add_team_member` and `remove_team_member` can take team grants. Override `covers` when your host's native levels rank. `examples/jit-demo/memory.rs` is a whole provider in a hundred lines.
+A registration under `github`, `gitlab` or `bitbucket` replaces the built-in provider. A provider that implements `repo_access`, `grant_repo` and `revoke_repo` can take repository grants, and one that implements `team_members`, `add_team_member` and `remove_team_member` can take team grants. Override `covers` when your host's native levels rank, and `parse_permission` when a native name means a shared permission. Override `identify` and `current_name` when names can change hands on your host, so that a grant follows its repository, team and user by ID, and `host` when several can be registered at different addresses. `examples/jit-demo/memory.rs` is a whole provider in a hundred lines.
 
 ## Testing
 
@@ -422,7 +434,7 @@ async fn a_tenants_grant_goes_to_their_gitlab(app: Application) {
 }
 ```
 
-`fake.calls()` lists every `Call`, and `fake.assert_nothing_sent()` asserts there were none. The fake supports what the real provider does, so an unsupported operation still fails.
+`fake.calls()` lists every `Call`, and `fake.assert_nothing_sent()` asserts there were none. The fake supports what the real provider does, so an unsupported operation still fails. `fake` panics when `APP_ENV` is `production`, where grants would be recorded and never made.
 
 To check the requests themselves, use `client::fake()`. Every built-in provider sends its requests through Laravel's HTTP client, so it answers them, and nothing reaches GitHub:
 
@@ -434,6 +446,14 @@ use laravel_jit::{GrantRequest, Jit, Permission, Status};
 #[laravel::test]
 async fn a_hotfix_grant_gives_write_access(app: Application) {
     let http = client::fake()
+        .with(
+            "api.github.com/user*/*",
+            json!({ "id": 1, "login": "octocat" }),
+        )
+        .with(
+            "api.github.com/repos/acme/api",
+            json!({ "id": 2, "name": "api" }),
+        )
         .with("api.github.com/repos/acme/api/collaborators?*", json!([]))
         .with("api.github.com/repos/acme/api/teams?*", json!([]))
         .with("api.github.com/repos/acme/api/collaborators/octocat", 204)
@@ -477,7 +497,7 @@ cargo run --example jit-demo -- jit:capabilities
 - Grants of organization membership or organization roles. Invitations aren't time-limited.
 - Approval endpoints: approving and denying are methods your application's routes call, with its own users and policy.
 - GitHub reports a collaborator's highest role from every source, so a collaborator who also has access through a team has that team's role recorded as their prior direct role, and it's what's put back.
-- A grant whose application was interrupted stays `applying` until someone looks at it. `jit:reconcile` reports it.
+- Closing a grant by hand whose repository was deleted or moved to another organization: it's tried again every hour.
 
 ## License
 

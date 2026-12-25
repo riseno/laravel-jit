@@ -4,11 +4,13 @@ use std::time::Duration;
 use laravel::cache::{self, Lock, LockTimeout};
 use laravel::db::{self, Values, col};
 use laravel::time::{Span, Timestamp, ToSpan};
+use ring::digest::{SHA256, digest};
 
 use crate::audit::{Action, Entry};
+use crate::error::plain;
 pub(crate) use crate::models::grant::GrantRow;
 pub use crate::models::grant::{Grant, GrantRequest, Status, Target};
-use crate::{Error, Jit, JitConfig, Operation, Provider, Subject, TeamRole};
+use crate::{Error, Jit, JitConfig, Named, Operation, Provider, Subject, TeamRole};
 
 pub(crate) mod approvals;
 pub(crate) mod connections;
@@ -41,26 +43,32 @@ pub(crate) async fn transition(id: i64, from: &[Status], changes: Values) -> lar
     Ok(changed > 0)
 }
 
-/// The pending and active grants that have run out, oldest first. One whose access the provider
-/// refused to end waits a minute after the first refusal, then twice as long after each, up to an
-/// hour.
+/// The grants to end now, oldest first: those that have run out, and those that may have been
+/// applied without the host saying so.
 pub(crate) async fn due(now: Timestamp) -> laravel::Result<Vec<Grant>> {
-    let statuses = [Status::Pending.as_str(), Status::Active.as_str()];
+    let live = [Status::Pending, Status::Applying, Status::Active].map(Status::as_str);
+    let unclear = col("status").eq(Status::Applying.as_str()) & col("attempts").gt(0);
     Ok(db::table("jit_grants")
-        .filter(col("status").is_in(statuses) & col("expires_at").le(now))
+        .filter((col("status").is_in(live) & col("expires_at").le(now)) | unclear)
         .order_by("id")
         .get::<GrantRow>()
         .await?
         .into_iter()
         .map(Grant::from)
-        .filter(|grant| {
-            grant.attempts == 0
-                || grant
-                    .updated_at
-                    .checked_add(backoff(grant.attempts))
-                    .is_ok_and(|retry| retry <= now)
-        })
+        .filter(|grant| is_due(grant, now))
         .collect())
+}
+
+/// Whether a live grant is to end now. One whose access the provider refused to end waits a
+/// minute after the first refusal, then twice as long after each, up to an hour.
+fn is_due(grant: &Grant, now: Timestamp) -> bool {
+    let unclear = grant.status == Status::Applying && grant.attempts > 0;
+    (unclear || grant.expires_at <= now)
+        && (grant.attempts == 0
+            || grant
+                .updated_at
+                .checked_add(backoff(grant.attempts))
+                .is_ok_and(|retry| retry <= now))
 }
 
 /// The wait after `attempts` refusals, less half a minute, so the scheduler's run a minute
@@ -73,33 +81,114 @@ fn backoff(attempts: i64) -> Span {
 /// How long a change waits for another one to the same access before it gives up.
 const WAIT: Duration = Duration::from_secs(30);
 
-/// The lock under which one change at a time applies or ends a subject's grants on a target, on
-/// every server that shares the cache store. It outlasts the provider's calls, which give up
-/// after a minute each.
+/// The cache store the locks are in: a table of their own, as the application's default store may
+/// be its memory, which no other server sees.
+pub(crate) const LOCKS: &str = "jit";
+
+/// The lock under which one change at a time applies or ends a subject's access to a target, on
+/// every server, however each grant names them. It outlasts the provider's calls, which give up
+/// after a minute or two each.
 pub(crate) fn lock(grant: &Grant) -> laravel::Result<Lock> {
-    let name = format!(
-        "jit:{}:{}:{}:{}",
-        grant.provider, grant.org, grant.target, grant.subject
-    );
-    cache::lock(&name.to_lowercase(), Duration::from_secs(600))
+    let name = digest(&SHA256, key(grant).as_bytes())
+        .as_ref()
+        .iter()
+        .fold("grant:".to_owned(), |name, byte| {
+            format!("{name}{byte:02x}")
+        });
+    Ok(cache::store(LOCKS)?.lock(&name, Duration::from_secs(900)))
+}
+
+/// What a grant gives access to and to whom, the same for every grant of the same access: by the
+/// host's IDs, or by names, ignoring case, where it has none.
+pub(crate) fn key(grant: &Grant) -> String {
+    let target = grant
+        .target_id
+        .clone()
+        .unwrap_or_else(|| format!("{}/{}", grant.org, grant.target.name()).to_lowercase());
+    let subject = grant
+        .subject_id
+        .clone()
+        .unwrap_or_else(|| grant.subject.name().to_lowercase());
+    [
+        grant.host.to_lowercase().as_str(),
+        grant.target.kind(),
+        &target,
+        grant.subject.kind(),
+        &subject,
+    ]
+    .join("\n")
+}
+
+impl From<&Target> for Named {
+    fn from(target: &Target) -> Self {
+        match target.clone() {
+            Target::Repo(name) => Self::Repo(name),
+            Target::Team(name) => Self::Team(name),
+        }
+    }
+}
+
+/// The grant with what the host calls its target now.
+async fn target_now(provider: &dyn Provider, grant: &Grant) -> crate::Result<Grant> {
+    let mut now = grant.clone();
+    if let Some(id) = &grant.target_id {
+        let name = provider
+            .current_name(&grant.org, &Named::from(&grant.target), id)
+            .await?;
+        now.target = match now.target {
+            Target::Repo(_) => Target::Repo(name),
+            Target::Team(_) => Target::Team(name),
+        };
+    }
+    Ok(now)
+}
+
+/// The grant with what the host calls its target and subject now, for the provider's calls. The
+/// person it's for may have renamed either since, and someone else may have the old name.
+async fn named_now(provider: &dyn Provider, grant: &Grant) -> crate::Result<Grant> {
+    let mut now = target_now(provider, grant).await?;
+    if let Some(id) = &grant.subject_id {
+        let subject = Named::Subject(grant.subject.clone());
+        let name = provider.current_name(&grant.org, &subject, id).await?;
+        now.subject = match now.subject {
+            Subject::User(_) => Subject::User(name),
+            Subject::Team(_) => Subject::Team(name),
+        };
+    }
+    Ok(now)
 }
 
 /// The subject's direct access to the target now: their permission, or their role in the team.
-pub(crate) async fn held(provider: &dyn Provider, grant: &Grant) -> crate::Result<Option<String>> {
+async fn held(provider: &dyn Provider, grant: &Grant) -> crate::Result<Option<String>> {
+    let is_theirs = |id: Option<&str>, name: &str| match (&grant.subject_id, id) {
+        (Some(subject), Some(id)) if !id.is_empty() => subject == id,
+        _ => grant.subject.name().eq_ignore_ascii_case(name),
+    };
     Ok(match &grant.target {
         Target::Repo(repo) => provider
             .repo_access(&grant.org, repo)
             .await?
             .into_iter()
-            .find(|access| access.subject.is(&grant.subject))
+            .find(|access| {
+                access.subject.kind() == grant.subject.kind()
+                    && is_theirs(access.id.as_deref(), access.subject.name())
+            })
             .map(|access| access.permission.to_string()),
         Target::Team(team) => provider
             .team_members(&grant.org, team)
             .await?
             .into_iter()
-            .find(|member| member.username.eq_ignore_ascii_case(grant.subject.name()))
+            .find(|member| is_theirs(Some(&member.id), &member.username))
             .map(|member| member.role.unwrap_or_else(|| TeamRole::Member.to_string())),
     })
+}
+
+/// What the subject holds, by the names the host has now.
+pub(crate) async fn held_now(
+    provider: &dyn Provider,
+    grant: &Grant,
+) -> crate::Result<Option<String>> {
+    held(provider, &named_now(provider, grant).await?).await
 }
 
 /// Whether holding `held` on the target gives `wanted`: permissions, or team roles.
@@ -116,11 +205,16 @@ pub(crate) fn covers(provider: &dyn Provider, target: &Target, held: &str, wante
 /// What the subject keeps once `grant` ends: the strongest of what they had before it and what
 /// their `others` grants on the target give. A level that doesn't rank against the one before
 /// it, such as a custom role, takes its place.
-fn remaining(provider: &dyn Provider, grant: &Grant, others: &[Grant]) -> Option<String> {
+fn remaining(
+    provider: &dyn Provider,
+    grant: &Grant,
+    prior: Option<String>,
+    others: &[Grant],
+) -> Option<String> {
     others
         .iter()
         .map(Grant::access)
-        .fold(grant.prior.clone(), |kept, access| match kept {
+        .fold(prior, |kept, access| match kept {
             Some(kept) if covers(provider, &grant.target, &kept, &access) => Some(kept),
             _ => Some(access),
         })
@@ -159,6 +253,97 @@ async fn take(provider: &dyn Provider, grant: &Grant) -> crate::Result<crate::Re
     }
 }
 
+/// What's left of what the subject had before the grant. Someone may have taken it away or
+/// lowered it since, as when they leave the company, and ending the grant mustn't give it back.
+fn still_prior(provider: &dyn Provider, grant: &Grant, held: Option<String>) -> Option<String> {
+    let (prior, held) = (grant.prior.clone()?, held?);
+    let covers = |held: &str, wanted: &str| covers(provider, &grant.target, held, wanted);
+    let team = matches!(grant.target, Target::Team(_));
+    if covers(&held, &grant.access()) || covers(&held, &prior) {
+        Some(prior)
+    } else if covers(&prior, &held) || team {
+        Some(held)
+    } else {
+        // They don't rank, such as custom roles...
+        Some(prior)
+    }
+}
+
+/// Whether the provider refused a change, so it wasn't made. Anything else, such as a dropped
+/// connection or a `500`, may have come after it was.
+fn refused(error: &Error) -> bool {
+    match error {
+        Error::Http { .. } => false,
+        Error::Api { status, .. } => (300..500).contains(status),
+        _ => true,
+    }
+}
+
+/// Refuse a request whose names can't be the host's, or don't fit what keeps them.
+fn check(request: &GrantRequest) -> laravel::Result<(Target, Subject)> {
+    let (Some(target), Some(subject)) = (request.target.clone(), request.subject.clone()) else {
+        return Err(abort(
+            422,
+            "A grant needs a repository or team, and a user or team.",
+        ));
+    };
+    if matches!((&target, &subject), (Target::Team(_), Subject::Team(_))) {
+        return Err(abort(422, "Only a user can join a team."));
+    }
+    if request.reason.trim().is_empty() || request.requester.trim().is_empty() {
+        return Err(abort(422, "A grant needs a reason and a requester."));
+    }
+    let permission = request.permission.to_string();
+    let texts = [
+        ("organization", request.org.as_str(), 255),
+        ("repository or team", target.name(), 255),
+        ("user or team", subject.name(), 255),
+        ("requester", &request.requester, 255),
+        (
+            "connection",
+            request.connection.as_deref().unwrap_or("-"),
+            255,
+        ),
+        ("permission", &permission, 64),
+    ];
+    for (what, text, max) in texts {
+        let blank = text.trim().is_empty() || matches!(text, "." | "..");
+        if blank || text.chars().any(char::is_control) || text.chars().count() > max {
+            return Err(abort(
+                422,
+                format!(
+                    "A grant's {what} is a name of at most {max} characters, without line breaks."
+                ),
+            ));
+        }
+    }
+    if request.reason.contains('\0') || request.reason.len() > 10_000 {
+        return Err(abort(422, "A grant's reason is at most 10,000 characters."));
+    }
+    Ok((target, subject))
+}
+
+/// What applying a grant is about to do.
+struct Plan {
+    provider: Arc<dyn Provider>,
+    now: Grant,
+    held: Option<String>,
+    prior: Option<String>,
+    preexisting: bool,
+    /// Whether what they hold gives what the grant does, so there's nothing to change.
+    enough: bool,
+}
+
+/// What ending a grant left.
+struct Ended {
+    /// What the subject keeps.
+    kept: Option<String>,
+    /// What's left of what they had before the grant.
+    prior: Option<String>,
+    unchanged: bool,
+    receipt: Option<crate::Receipt>,
+}
+
 impl Jit {
     /// Ask for time-limited access. The grant applies at once, or waits for
     /// [`approve`](Self::approve) when `JIT_REQUIRE_APPROVAL` or
@@ -175,26 +360,14 @@ impl Jit {
     /// team grant for a team, or an expiry in the past or past `JIT_MAX_DURATION`, and with
     /// [`Error::Unsupported`] when the provider can't grant the target. When the provider
     /// refuses to apply it, the grant is `failed` and the provider's error is returned.
-    pub async fn grant(&self, request: GrantRequest) -> laravel::Result<Grant> {
+    pub async fn grant(&self, mut request: GrantRequest) -> laravel::Result<Grant> {
         let config = laravel::config().section::<JitConfig>().clone();
-        let connection = request.connection.as_deref();
-        if connection.is_some_and(|name| name.trim().is_empty()) {
-            return Err(abort(422, "A grant's connection can't be blank."));
-        }
-        let provider = self.provider_for(&request.provider, connection).await?;
-        let (Some(target), Some(subject)) = (&request.target, &request.subject) else {
-            return Err(abort(
-                422,
-                "A grant needs a repository or team, and a user or team.",
-            ));
-        };
-        if matches!((target, subject), (Target::Team(_), Subject::Team(_))) {
-            return Err(abort(422, "Only a user can join a team."));
-        }
-        if request.reason.trim().is_empty() || request.requester.trim().is_empty() {
-            return Err(abort(422, "A grant needs a reason and a requester."));
-        }
-        let needs = match target {
+        let provider = self
+            .provider_for(&request.provider, request.connection.as_deref())
+            .await?;
+        let (target, subject) = check(&request)?;
+        request.permission = provider.parse_permission(&request.permission.to_string());
+        let needs = match &target {
             Target::Repo(_) => [
                 Operation::RepoAccess,
                 Operation::GrantRepo,
@@ -230,17 +403,31 @@ impl Jit {
             .as_ref()
             .map_or(config.require_approval, |rule| rule(&request));
         let dry_run = request.dry_run || config.dry_run;
+        let (target_id, subject_id) = if dry_run {
+            (None, None)
+        } else {
+            let subject = Named::Subject(subject.clone());
+            (
+                provider
+                    .identify(&request.org, &Named::from(&target))
+                    .await?,
+                provider.identify(&request.org, &subject).await?,
+            )
+        };
 
         let id = db::table("jit_grants")
             .insert_get_id(
                 Values::new()
                     .set("provider", &request.provider)
                     .set("connection", &request.connection)
+                    .set("host", provider.host())
                     .set("org", &request.org)
                     .set("target_type", target.kind())
                     .set("target", target.name())
+                    .set("target_id", target_id)
                     .set("subject_type", subject.kind())
                     .set("subject", subject.name())
+                    .set("subject_id", subject_id)
                     .set("permission", request.permission.to_string())
                     .set(
                         "status",
@@ -282,7 +469,7 @@ impl Jit {
             .await;
         match applied {
             Err(error) if error.is::<LockTimeout>() => {
-                self.fail(&grant, actor, error.to_string()).await?;
+                self.fail(&grant, actor, &error.to_string()).await?;
                 Err(error)
             }
             applied => applied,
@@ -290,51 +477,106 @@ impl Jit {
     }
 
     async fn apply_locked(&self, grant: &Grant, actor: &str) -> laravel::Result<Grant> {
-        let access = grant.access();
-        // What the subject holds now, what they held before this grant and those it joins,
-        // whether that gave what this one does, and the provider's receipt when it changed
-        // anything...
-        let applied = if grant.dry_run {
-            Ok((None, None, false, None))
-        } else {
-            let others = self.overlapping(grant).await?;
-            async {
-                let provider = self
-                    .provider_for(&grant.provider, grant.connection.as_deref())
-                    .await?;
-                let has = |level: &Option<String>| {
-                    level
-                        .as_deref()
-                        .is_some_and(|level| covers(&*provider, &grant.target, level, &access))
-                };
-                let held = held(&*provider, grant).await?;
-                let prior = others
-                    .first()
-                    .map_or_else(|| held.clone(), |other| other.prior.clone());
-                let preexisting = has(&prior);
-                if has(&held) {
-                    return Ok((held, prior, preexisting, None));
-                }
-                let receipt = give(&*provider, grant, &access).await?;
-                Ok::<_, Error>((held, prior, preexisting, Some(receipt)))
-            }
-            .await
-        };
+        // It may have run out or been revoked while this waited for the lock...
+        let grant = &self.find_or_fail(grant.id).await?;
+        if grant.status != Status::Applying || grant.expires_at <= now() {
+            return Err(abort(
+                409,
+                format!("Grant {} ran out or ended before it was applied.", grant.id),
+            ));
+        }
+        if grant.dry_run {
+            return self.activate(grant, actor, None, None).await;
+        }
 
-        let (held, prior, preexisting, receipt) = match applied {
-            Ok(applied) => applied,
+        let others = self.overlapping(grant).await?;
+        let plan = match self.plan(grant, &others).await {
+            Ok(plan) => plan,
             Err(error) => {
-                self.fail(grant, actor, error.to_string()).await?;
+                self.fail(grant, actor, &error.to_string()).await?;
                 return Err(error.into());
             }
         };
+        // Saved before the host is asked, so whatever happens next, such as this server dying,
+        // ending the grant knows there may be access to take back, and what to put back...
+        let planned = transition(
+            grant.id,
+            &[Status::Applying],
+            Values::new()
+                .set("prior", &plan.prior)
+                .set("preexisting", plan.preexisting)
+                .set("applied_at", now()),
+        )
+        .await;
+        match planned {
+            Ok(true) => {}
+            Ok(false) => return Err(abort(409, format!("Grant {} has ended.", grant.id))),
+            Err(error) => {
+                self.fail(grant, actor, "what they had before couldn't be saved")
+                    .await?;
+                return Err(error);
+            }
+        }
+        if plan.enough {
+            return self.activate(grant, actor, plan.held, None).await;
+        }
+        match give(&*plan.provider, &plan.now, &grant.access()).await {
+            Ok(receipt) => self.activate(grant, actor, plan.held, Some(receipt)).await,
+            Err(error) => {
+                self.undo(grant.id, actor, &error).await?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// What the subject holds, what they held before this grant and those it joins, and whether
+    /// either gives what this one does.
+    async fn plan(&self, grant: &Grant, others: &[Grant]) -> crate::Result<Plan> {
+        let provider = self
+            .provider_for(&grant.provider, grant.connection.as_deref())
+            .await?;
+        let now = named_now(&*provider, grant).await?;
+        let held = held(&*provider, &now).await?;
+        if let (Target::Team(team), Some(role)) = (&grant.target, &held)
+            && role.parse::<TeamRole>().is_err()
+        {
+            return Err(Error::Invalid(format!(
+                "{} is in {team} as `{role}` already, which ending a grant couldn't put back: change their role there, or remove them first",
+                grant.subject
+            )));
+        }
+        let prior = others
+            .first()
+            .map_or_else(|| held.clone(), |other| other.prior.clone());
+        let access = grant.access();
+        let gives = |level: &Option<String>| {
+            level
+                .as_deref()
+                .is_some_and(|level| covers(&*provider, &grant.target, level, &access))
+        };
+        Ok(Plan {
+            preexisting: gives(&prior),
+            enough: gives(&held),
+            now,
+            held,
+            prior,
+            provider,
+        })
+    }
+
+    /// Make a grant that's applied `active`.
+    async fn activate(
+        &self,
+        grant: &Grant,
+        actor: &str,
+        held: Option<String>,
+        receipt: Option<crate::Receipt>,
+    ) -> laravel::Result<Grant> {
         transition(
             grant.id,
             &[Status::Applying],
             Values::new()
                 .set("status", Status::Active.as_str())
-                .set("prior", &prior)
-                .set("preexisting", preexisting)
                 .set("applied_at", now()),
         )
         .await?;
@@ -342,20 +584,39 @@ impl Jit {
         let changed = grant.dry_run || receipt.is_some();
         Entry::of(grant, Action::Applied, actor)
             .before(before.clone())
-            .after(if changed { access } else { before })
+            .after(if changed { grant.access() } else { before })
             .response(receipt.and_then(|receipt| receipt.request_id.or(receipt.id)))
             .record()
             .await?;
         self.find_or_fail(grant.id).await
     }
 
+    /// Settle a grant whose access the host didn't confirm: `failed` once it's sure there's none,
+    /// or left `applying`, with an attempt counted, for the expiry runs to end.
+    async fn undo(&self, id: i64, actor: &str, error: &Error) -> laravel::Result<()> {
+        let grant = self.find_or_fail(id).await?;
+        let message = error.to_string();
+        if refused(error) {
+            return self.fail(&grant, actor, &message).await;
+        }
+        match self.withdraw(&grant).await? {
+            Ok(_) => self.fail(&grant, actor, &message).await,
+            Err(refusal) => {
+                let message = format!("{message}. Taking it back: {refusal}");
+                self.stuck(&grant, actor, &message).await
+            }
+        }
+    }
+
     /// Mark a grant that couldn't be applied `failed`, with why.
-    async fn fail(&self, grant: &Grant, actor: &str, message: String) -> laravel::Result<()> {
+    async fn fail(&self, grant: &Grant, actor: &str, message: &str) -> laravel::Result<()> {
+        let message = plain(message, 1000);
         transition(
             grant.id,
             &[Status::Applying],
             Values::new()
                 .set("status", Status::Failed.as_str())
+                .set("applied_at", None::<Timestamp>)
                 .set("last_error", &message),
         )
         .await?;
@@ -366,34 +627,111 @@ impl Jit {
         Ok(())
     }
 
-    /// The subject's other active grants on the grant's target, oldest first. Dry runs gave
-    /// nothing, so they're left out.
+    /// Count a refusal to end a grant's access, which it keeps, with why.
+    async fn stuck(&self, grant: &Grant, actor: &str, message: &str) -> laravel::Result<()> {
+        let message = plain(message, 1000);
+        db::table("jit_grants")
+            .filter(col("id").eq(grant.id))
+            .update(
+                Values::new()
+                    .set("attempts", col("attempts") + 1)
+                    .set("last_error", &message)
+                    .set("updated_at", now()),
+            )
+            .await?;
+        Entry::of(grant, Action::Failed, actor)
+            .before(grant.access())
+            .after(message)
+            .record()
+            .await?;
+        crate::grants::scheduler::alert(self.find_or_fail(grant.id).await?).await;
+        Ok(())
+    }
+
+    /// The other grants of the same access, oldest first, whichever connection or name they go
+    /// through: the active ones, and those that may have been applied. Dry runs gave nothing, so
+    /// they're left out.
     async fn overlapping(&self, grant: &Grant) -> laravel::Result<Vec<Grant>> {
-        // ponytail: reads every active grant; filter in SQL if there are thousands.
+        let key = key(grant);
+        // ponytail: reads every live grant; filter in SQL if there are thousands.
         Ok(self
-            .grants(&[Status::Active])
+            .grants(&[Status::Active, Status::Applying])
             .await?
             .into_iter()
             .rev()
             .filter(|other| {
                 other.id != grant.id
                     && !other.dry_run
-                    && other.provider == grant.provider
-                    && other.connection == grant.connection
-                    && other.org == grant.org
-                    && other.target.kind() == grant.target.kind()
-                    && other
-                        .target
-                        .name()
-                        .eq_ignore_ascii_case(grant.target.name())
-                    && other.subject.is(&grant.subject)
+                    && other.applied_at.is_some()
+                    && self::key(other) == key
             })
             .collect())
     }
 
-    /// End grant `id`, under its lock, unless it isn't active anymore, which is `None`. What the
-    /// subject keeps is what they had before, or what another of their grants on the target
-    /// gives, or nothing. When the provider refuses, the grant stays active with the error and
+    /// Take a grant's access away on the host, and put back what the subject keeps: what they had
+    /// before, or what another of their grants on the target gives. The inner result is the
+    /// provider's.
+    async fn withdraw(&self, grant: &Grant) -> laravel::Result<crate::Result<Ended>> {
+        // A grant that has run out keeps nothing, even while it can't be ended...
+        let mut others = self.overlapping(grant).await?;
+        others.retain(|other| other.status == Status::Active && other.expires_at > now());
+        // A connection that can't be used counts as a refusal, so it holds up only its own
+        // grants...
+        Ok(async {
+            let provider = self
+                .provider_for(&grant.provider, grant.connection.as_deref())
+                .await?;
+            let unchanged = |kept, prior| {
+                Ok(Ended {
+                    kept,
+                    prior,
+                    unchanged: true,
+                    receipt: None,
+                })
+            };
+            if grant.preexisting {
+                return unchanged(grant.prior.clone(), grant.prior.clone());
+            }
+            let named = match named_now(&*provider, grant).await {
+                Ok(named) => named,
+                // A deleted account has nothing left to end, once the host's list agrees...
+                Err(error @ Error::NotFound { .. }) if grant.subject_id.is_some() => {
+                    let target = target_now(&*provider, grant).await?;
+                    return match held(&*provider, &target).await? {
+                        None => unchanged(None, None),
+                        Some(_) => Err(error),
+                    };
+                }
+                Err(error) => return Err(error),
+            };
+            let held = match grant.prior {
+                Some(_) => held(&*provider, &named).await?,
+                None => None,
+            };
+            let prior = still_prior(&*provider, grant, held.clone());
+            let kept = remaining(&*provider, grant, prior.clone(), &others);
+            let covered = kept
+                .as_deref()
+                .is_some_and(|kept| covers(&*provider, &grant.target, kept, &grant.access()));
+            if covered || (kept.is_some() && kept == held) {
+                return unchanged(kept, prior);
+            }
+            let receipt = match &kept {
+                Some(kept) => give(&*provider, &named, kept).await?,
+                None => take(&*provider, &named).await?,
+            };
+            Ok::<_, Error>(Ended {
+                kept,
+                prior,
+                unchanged: false,
+                receipt: Some(receipt),
+            })
+        }
+        .await)
+    }
+
+    /// End grant `id`, under its lock, unless it has ended, or isn't due when it's to expire,
+    /// which is `None`. When the provider refuses, the grant keeps its status with the error and
     /// another attempt counted, and the inner result is the provider's error.
     pub(crate) async fn end_locked(
         &self,
@@ -402,79 +740,62 @@ impl Jit {
         actor: &str,
     ) -> laravel::Result<Option<crate::Result<Grant>>> {
         let grant = self.find_or_fail(id).await?;
-        if grant.status != Status::Active {
+        let live = matches!(grant.status, Status::Active | Status::Applying);
+        // Another server may have tried or someone extended it since it was read...
+        if !live || (status == Status::Expired && !is_due(&grant, now())) {
             return Ok(None);
         }
-        let access = grant.access();
-        // What the subject keeps, whether that's what they have already, and the provider's
-        // receipt when it changed anything...
-        let ended = if grant.dry_run {
-            Ok((grant.prior.clone(), false, None))
+        // One the host never confirmed failed, unless it has run out as well...
+        let status = if status == Status::Expired && grant.expires_at > now() {
+            Status::Failed
         } else {
-            let others = self.overlapping(&grant).await?;
-            // A connection that can't be used counts as a refusal, so it holds up only its own
-            // grants...
-            async {
-                let provider = self
-                    .provider_for(&grant.provider, grant.connection.as_deref())
-                    .await?;
-                let kept = remaining(&*provider, &grant, &others);
-                if grant.preexisting
-                    || kept
-                        .as_deref()
-                        .is_some_and(|kept| covers(&*provider, &grant.target, kept, &access))
-                {
-                    return Ok((kept, true, None));
-                }
-                let receipt = match &kept {
-                    Some(kept) => give(&*provider, &grant, kept).await?,
-                    None => take(&*provider, &grant).await?,
-                };
-                Ok::<_, Error>((kept, false, Some(receipt)))
-            }
-            .await
+            status
         };
-        let (kept, unchanged, receipt) = match ended {
-            Ok(ended) => ended,
-            Err(error) => {
-                let message = error.to_string();
-                db::table("jit_grants")
-                    .filter(col("id").eq(id))
-                    .update(
-                        Values::new()
-                            .set("attempts", col("attempts") + 1)
-                            .set("last_error", &message)
-                            .set("updated_at", now()),
-                    )
-                    .await?;
-                Entry::of(&grant, Action::Failed, actor)
-                    .before(access)
-                    .after(message)
-                    .record()
-                    .await?;
-                crate::grants::scheduler::alert(self.find_or_fail(id).await?).await;
-                return Ok(Some(Err(error)));
+        let ended = if grant.dry_run || grant.applied_at.is_none() {
+            Ended {
+                kept: grant.prior.clone(),
+                prior: grant.prior.clone(),
+                unchanged: !grant.dry_run,
+                receipt: None,
+            }
+        } else {
+            match self.withdraw(&grant).await? {
+                Ok(ended) => ended,
+                Err(error) => {
+                    self.stuck(&grant, actor, &error.to_string()).await?;
+                    return Ok(Some(Err(error)));
+                }
             }
         };
 
-        let ended = transition(
+        let recorded = transition(
             id,
-            &[Status::Active],
+            &[Status::Active, Status::Applying],
             Values::new()
                 .set("status", status.as_str())
+                .set("prior", &ended.prior)
                 .set("ended_at", now()),
         )
         .await?;
-        if ended {
+        if recorded {
             let action = match status {
                 Status::Expired => Action::Expired,
+                Status::Failed => Action::Failed,
                 _ => Action::Revoked,
             };
-            let after = kept.unwrap_or_else(|| "none".to_owned());
+            let after = ended.kept.unwrap_or_else(|| "none".to_owned());
             Entry::of(&grant, action, actor)
-                .before(if unchanged { after.clone() } else { access })
+                .before(if ended.unchanged {
+                    after.clone()
+                } else {
+                    grant.access()
+                })
                 .after(after)
-                .response(receipt.and_then(|receipt| receipt.request_id.or(receipt.id)))
+                .response(
+                    ended
+                        .receipt
+                        .and_then(|receipt| receipt.request_id.or(receipt.id)),
+                )
                 .record()
                 .await?;
         }
@@ -542,12 +863,13 @@ impl Jit {
                 "A grant expires in the future, within JIT_MAX_DURATION.",
             ));
         }
-        let extended = transition(
-            id,
-            &[Status::Pending, Status::Applying, Status::Active],
-            Values::new().set("expires_at", expires_at),
-        )
-        .await?;
+        let mut changes = Values::new().set("expires_at", expires_at);
+        if grant.status == Status::Active {
+            // Refusals to end it count from the start, so it alerts again...
+            changes = changes.set("attempts", 0);
+        }
+        let live = [Status::Pending, Status::Applying, Status::Active];
+        let extended = transition(id, &live, changes).await?;
         if !extended {
             return Err(abort(409, format!("Grant {id} is {}.", grant.status)));
         }
@@ -564,12 +886,12 @@ impl Jit {
     ///
     /// # Errors
     ///
-    /// Fails with a `404` for an unknown grant, a `409` for one being applied, and with the
-    /// provider's error when it can't end the access, which the grant keeps.
+    /// Fails with a `404` for an unknown grant, a `423` when another change to the access takes too
+    /// long, and with the provider's error when it can't end the access, which the grant keeps.
     pub async fn revoke(&self, id: i64, actor: &str) -> laravel::Result<Grant> {
         let grant = self.find_or_fail(id).await?;
         match grant.status {
-            Status::Active => {
+            Status::Active | Status::Applying => {
                 let ended = lock(&grant)?
                     .block(WAIT)
                     .get(|| self.end_locked(id, Status::Revoked, actor))
@@ -597,7 +919,6 @@ impl Jit {
                 }
                 self.find_or_fail(id).await
             }
-            Status::Applying => Err(abort(409, format!("Grant {id} is being applied."))),
             Status::Denied | Status::Expired | Status::Revoked | Status::Failed => Ok(grant),
         }
     }

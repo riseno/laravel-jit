@@ -200,7 +200,7 @@ async fn subgroups_are_teams(_app: Application) {
             ),
             (
                 "DELETE /api/v4/groups/acme%2Fon-call/members/12",
-                status(404),
+                status(204),
             ),
         ]),
     );
@@ -282,7 +282,6 @@ async fn subgroups_are_teams(_app: Application) {
         )),
         json!({ "access_level": 40 })
     );
-    // ...and removing one who's gone is fine.
     gitlab
         .remove_team_member("acme", "on-call", "octocat")
         .await

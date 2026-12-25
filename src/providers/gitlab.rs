@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::http;
 use crate::{
-    Error, Invitation, Invitee, Member, Operation, Permission, Provider, Receipt, RepoAccess,
-    Result, Subject, Team, TeamRole, TeamSpec,
+    Error, Invitation, Invitee, Member, Named, Operation, Permission, Provider, Receipt,
+    RepoAccess, Result, Subject, Team, TeamRole, TeamSpec,
 };
 
 const NAME: &str = "gitlab";
@@ -113,7 +113,12 @@ impl GitLab {
                 .chain(&[("owner", 50)])
                 .find(|(role, _)| role == name)
                 .map(|(_, level)| *level)
-                .or_else(|| name.parse().ok())
+                .or_else(|| {
+                    // GitLab has no level between Maintainer and Owner, or above it...
+                    name.parse()
+                        .ok()
+                        .filter(|level| matches!(level, 0..=40 | 50))
+                })
                 .ok_or_else(|| Error::Invalid(format!("GitLab has no role `{name}`")))?,
         })
     }
@@ -177,6 +182,10 @@ impl GitLab {
         .await
     }
 
+    async fn get(&self, path: &str, parameters: &[(&str, &str)]) -> Result<Value> {
+        http::json(NAME, self.api(Method::GET, path, parameters)?).await
+    }
+
     /// A user's ID: the number itself, or the ID of the user with this username.
     async fn user_id(&self, user: &str) -> Result<i64> {
         if let Ok(id) = user.parse() {
@@ -189,17 +198,18 @@ impl GitLab {
         )
         .await?;
         found
-            .first()
+            .iter()
+            .find(|found| {
+                found["username"]
+                    .as_str()
+                    .is_some_and(|username| username.eq_ignore_ascii_case(user))
+            })
             .and_then(|user| user["id"].as_i64())
             .ok_or_else(|| Error::Invalid(format!("GitLab has no user `{user}`")))
     }
 
     async fn group_id(&self, path: &str) -> Result<i64> {
-        let group: Value = http::json(
-            NAME,
-            self.api(Method::GET, "/groups/{group}", &[("group", path)])?,
-        )
-        .await?;
+        let group = self.get("/groups/{group}", &[("group", path)]).await?;
         group["id"]
             .as_i64()
             .ok_or_else(|| Error::Invalid(format!("GitLab's group `{path}` has no ID")))
@@ -238,16 +248,65 @@ impl GitLab {
     }
 
     async fn remove(&self, members: &str, id: &str, user: &str) -> Result<Receipt> {
-        let user = match self.user_id(user).await {
-            Err(Error::Invalid(_)) => return Ok(Receipt::default()),
-            user => user?,
-        };
+        let user = self.user_id(user).await?.to_string();
         let request = self.api(
             Method::DELETE,
             &format!("/{members}/{{id}}/members/{{user}}"),
-            &[("id", id), ("user", &user.to_string())],
+            &[("id", id), ("user", &user)],
         )?;
-        http::gone(http::send(NAME, request).await)
+        http::gone(http::send(NAME, request).await, async {
+            let left = self
+                .list(&format!("/{members}/{{id}}/members"), &[("id", id)])
+                .await?;
+            Ok(left.iter().any(|member| http::text(&member["id"]) == user))
+        })
+        .await
+    }
+
+    /// The groups a project is shared with: their IDs, full paths and levels.
+    async fn shares(&self, project: &str) -> Result<Vec<(i64, String, u16)>> {
+        let shared = self
+            .get("/projects/{project}", &[("project", project)])
+            .await?;
+        Ok(shared["shared_with_groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|group| {
+                (
+                    group["group_id"].as_i64().unwrap_or_default(),
+                    http::text(&group["group_full_path"]),
+                    level(&group["group_access_level"]),
+                )
+            })
+            .collect())
+    }
+
+    async fn share(&self, project: &str, group: i64, level: u16) -> Result<http::Answer> {
+        let request = self
+            .api(
+                Method::POST,
+                "/projects/{project}/share",
+                &[("project", project)],
+            )?
+            .json(json!({ "group_id": group, "group_access": level }));
+        http::send(NAME, request).await
+    }
+
+    async fn unshare(&self, project: &str, group: i64) -> Result<Receipt> {
+        let request = self.api(
+            Method::DELETE,
+            "/projects/{project}/share/{group}",
+            &[("project", project), ("group", &group.to_string())],
+        )?;
+        http::gone(http::send(NAME, request).await, async {
+            Ok(self
+                .shares(project)
+                .await?
+                .iter()
+                .any(|(id, ..)| *id == group))
+        })
+        .await
     }
 }
 
@@ -315,6 +374,52 @@ impl Provider for GitLab {
         }
     }
 
+    fn parse_permission(&self, name: &str) -> Permission {
+        let native = Permission::from(name);
+        Self::to_native(&native).map_or(native, Self::from_native)
+    }
+
+    fn host(&self) -> &str {
+        &self.url
+    }
+
+    async fn identify(&self, org: &str, named: &Named) -> Result<Option<String>> {
+        let found = match named {
+            Named::Repo(repo) => {
+                self.get("/projects/{project}", &[("project", &path(org, repo))])
+                    .await?
+            }
+            Named::Team(team) => {
+                self.get("/groups/{group}", &[("group", &path(org, team))])
+                    .await?
+            }
+            Named::Subject(Subject::Team(group)) => {
+                self.get("/groups/{group}", &[("group", group)]).await?
+            }
+            Named::Subject(Subject::User(user)) => {
+                return Ok(Some(self.user_id(user).await?.to_string()));
+            }
+        };
+        http::id(NAME, &found).map(Some)
+    }
+
+    /// GitLab takes a user's or a group's ID in place of its name.
+    async fn current_name(&self, org: &str, named: &Named, id: &str) -> Result<String> {
+        let full = match named {
+            Named::Subject(_) => return Ok(id.to_owned()),
+            Named::Repo(_) => {
+                self.get("/projects/{id}", &[("id", id)]).await?["path_with_namespace"].clone()
+            }
+            Named::Team(_) => self.get("/groups/{id}", &[("id", id)]).await?["full_path"].clone(),
+        };
+        let full = http::text(&full);
+        full.split_at_checked(org.len())
+            .filter(|(group, _)| group.eq_ignore_ascii_case(org))
+            .and_then(|(_, rest)| rest.strip_prefix('/'))
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Invalid(format!("`{}` isn't in {org} anymore", named.name())))
+    }
+
     /// An email address gets an invitation, which [`cancel_invitation`](Provider::cancel_invitation)
     /// withdraws by the address. A user GitLab knows joins at once.
     async fn invite(&self, org: &str, invitee: &Invitee, role: &Permission) -> Result<Invitation> {
@@ -357,7 +462,7 @@ impl Provider for GitLab {
         }
         Err(Error::Api {
             provider: NAME.to_owned(),
-            status: response.status().as_u16(),
+            status: response.status,
             message,
         })
     }
@@ -405,7 +510,13 @@ impl Provider for GitLab {
                 &[("group", org), ("email", email)],
             )?
             .redact_url();
-        http::gone(http::send(NAME, request).await)
+        http::gone(http::send(NAME, request).await, async {
+            let pending = self.pending_invitations(org).await?;
+            Ok(pending
+                .iter()
+                .any(|pending| pending.invitee.eq_ignore_ascii_case(email)))
+        })
+        .await
     }
 
     async fn teams(&self, org: &str) -> Result<Vec<Team>> {
@@ -453,10 +564,14 @@ impl Provider for GitLab {
             "/groups/{group}",
             &[("group", &path(org, slug))],
         )?;
-        http::gone(http::send(NAME, request).await)
+        http::gone(http::send(NAME, request).await, async {
+            Ok(self.teams(org).await?.iter().any(|team| team.slug == slug))
+        })
+        .await
     }
 
-    /// The subgroup's direct members: maintainers from Maintainer (40) up, members below.
+    /// The subgroup's direct members: maintainers from Maintainer (40) up, members from Developer
+    /// (30), and lower roles by their own names, such as `guest`.
     async fn team_members(&self, org: &str, slug: &str) -> Result<Vec<Member>> {
         let members = self
             .list("/groups/{group}/members", &[("group", &path(org, slug))])
@@ -464,12 +579,14 @@ impl Provider for GitLab {
         Ok(members
             .iter()
             .map(|value| {
-                let role = if level(&value["access_level"]) >= 40 {
-                    TeamRole::Maintainer
-                } else {
-                    TeamRole::Member
-                };
-                member(value, role.to_string())
+                member(
+                    value,
+                    match level(&value["access_level"]) {
+                        40.. => TeamRole::Maintainer.to_string(),
+                        30.. => TeamRole::Member.to_string(),
+                        lower => Self::from_native(lower).to_string(),
+                    },
+                )
             })
             .collect())
     }
@@ -496,30 +613,24 @@ impl Provider for GitLab {
         let members = self
             .list("/projects/{project}/members", &[("project", &project)])
             .await?;
-        let shared: Value = http::json(
-            NAME,
-            self.api(Method::GET, "/projects/{project}", &[("project", &project)])?,
-        )
-        .await?;
-        let groups = shared["shared_with_groups"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let groups = self.shares(&project).await?;
         Ok(members
             .iter()
             .map(|member| RepoAccess {
+                id: Some(http::text(&member["id"])),
                 subject: Subject::User(http::text(&member["username"])),
                 permission: Self::from_native(level(&member["access_level"])),
             })
-            .chain(groups.iter().map(|group| RepoAccess {
-                subject: Subject::Team(http::text(&group["group_full_path"])),
-                permission: Self::from_native(level(&group["group_access_level"])),
+            .chain(groups.into_iter().map(|(id, path, level)| RepoAccess {
+                id: Some(id.to_string()),
+                subject: Subject::Team(path),
+                permission: Self::from_native(level),
             }))
             .collect())
     }
 
     /// A user becomes a project member. A team is a group the project is shared with, again if
-    /// it's shared already, to change its level.
+    /// it's shared already, to change its level, which is put back if GitLab refuses the new one.
     async fn grant_repo(
         &self,
         org: &str,
@@ -535,18 +646,19 @@ impl Provider for GitLab {
             }
             Subject::Team(group) => self.group_id(group).await?,
         };
-        let share = || {
-            self.api(
-                Method::POST,
-                "/projects/{project}/share",
-                &[("project", &project)],
-            )
-            .map(|request| request.json(json!({ "group_id": group, "group_access": level })))
-        };
-        let response = match http::send(NAME, share()?).await {
+        let response = match self.share(&project, group, level).await {
             Err(error) if error.is_status(409) => {
-                http::gone(http::send(NAME, self.unshare(&project, group)?).await)?;
-                http::send(NAME, share()?).await?
+                let shares = self.shares(&project).await?;
+                self.unshare(&project, group).await?;
+                match self.share(&project, group, level).await {
+                    Err(error) => {
+                        if let Some((.., before)) = shares.iter().find(|(id, ..)| *id == group) {
+                            self.share(&project, group, *before).await?;
+                        }
+                        return Err(error);
+                    }
+                    response => response?,
+                }
             }
             response => response?,
         };
@@ -557,11 +669,10 @@ impl Provider for GitLab {
         let project = path(org, repo);
         match subject {
             Subject::User(user) => self.remove("projects", &project, user).await,
-            Subject::Team(group) => match self.group_id(group).await {
-                Ok(group) => http::gone(http::send(NAME, self.unshare(&project, group)?).await),
-                Err(error) if error.is_status(404) => Ok(Receipt::default()),
-                Err(error) => Err(error),
-            },
+            Subject::Team(group) => {
+                let group = self.group_id(group).await?;
+                self.unshare(&project, group).await
+            }
         }
     }
 
@@ -582,16 +693,6 @@ impl Provider for GitLab {
             Err(error) if error.is_status(404) => Ok(None),
             Err(error) => Err(error),
         }
-    }
-}
-
-impl GitLab {
-    fn unshare(&self, project: &str, group: i64) -> Result<PendingRequest> {
-        self.api(
-            Method::DELETE,
-            "/projects/{project}/share/{group}",
-            &[("project", project), ("group", &group.to_string())],
-        )
     }
 }
 

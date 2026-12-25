@@ -117,5 +117,20 @@ impl Error {
     }
 }
 
+/// What a host said, fit to store and show: no longer than `max` characters, and without control
+/// characters, as PostgreSQL refuses a NUL and a terminal obeys the rest.
+#[cfg(any(
+    feature = "database",
+    feature = "github",
+    feature = "gitlab",
+    feature = "bitbucket"
+))]
+pub(crate) fn plain(text: &str, max: usize) -> String {
+    text.chars()
+        .map(|char| if char.is_control() { ' ' } else { char })
+        .take(max)
+        .collect()
+}
+
 /// What provider calls return.
 pub type Result<T, E = Error> = std::result::Result<T, E>;

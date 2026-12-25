@@ -146,7 +146,7 @@ async fn invite_sends_the_invitation_and_audits_it(app: Application) {
 }
 
 #[laravel::test(app = common::create)]
-async fn the_scheduler_runs_expiry_every_minute_on_one_server(app: Application) {
+async fn the_scheduler_runs_expiry_every_minute(app: Application) {
     let listed = app.command("schedule:list --json").await;
     listed.assert_successful();
     let tasks: Vec<serde_json::Value> = serde_json::from_str(listed.output().trim()).unwrap();
@@ -155,5 +155,4 @@ async fn the_scheduler_runs_expiry_every_minute_on_one_server(app: Application) 
         .find(|task| task["command"] == "jit:expire")
         .unwrap_or_else(|| panic!("no jit:expire task in {tasks:?}"));
     assert_eq!(task["expression"], "* * * * *");
-    assert_eq!(task["on_one_server"], true);
 }

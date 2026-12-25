@@ -6,26 +6,79 @@ use std::collections::HashMap;
 #[cfg(any(feature = "github", feature = "bitbucket"))]
 use std::sync::Mutex;
 
+use std::time::{Duration, Instant};
+
 use laravel::http::Method;
-use laravel::http::client::{self, Backoff, PendingRequest, Response};
+use laravel::http::client::reqwest::Url;
+use laravel::http::client::reqwest::header::HeaderMap;
+use laravel::http::client::reqwest::redirect::Policy;
+use laravel::http::client::{self, Backoff, PendingRequest};
+use laravel::stream::StreamExt as _;
 use laravel::time::{Timestamp, ToSpan};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::error::plain;
 use crate::{Error, Receipt, Result};
+
+/// The most a host may answer with. A page of a hundred members is well under one.
+const MAX_BODY: usize = 10 * 1024 * 1024;
+
+/// The most pages a list may have, and the longest it may take, so a host can't hold a change up
+/// for good.
+const MAX_PAGES: usize = 1000;
+const MAX_TIME: Duration = Duration::from_secs(120);
+
+/// A host's successful answer, read whole.
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)?.to_str().ok()
+    }
+}
 
 /// Send a provider's request: retried after a rate limit's `Retry-After` or a `503`, and, when
 /// sending it again can't change anything twice, after a dropped connection, a `502` or a `504`.
-/// The retries and their waits fit in a minute. An answer outside `2xx` is an [`Error`].
-pub(crate) async fn send(provider: &str, request: PendingRequest) -> Result<Response> {
+/// The retries and their waits fit in a minute. An answer outside `2xx` is an [`Error`], a
+/// redirect too: following one would take the request wherever the host says, and turn a removal
+/// into a `GET`.
+pub(crate) async fn send(provider: &str, request: PendingRequest) -> Result<Answer> {
     let idempotent = !matches!(*request.method(), Method::POST | Method::PATCH);
-    request
+    let secret = request
+        .header_value("authorization")
+        .and_then(|value| value.split_once(' '))
+        .map(|(_, secret)| secret.to_owned());
+    let started = Instant::now();
+    // ponytail: a transport per request, so no connection is reused; share one if grants are many.
+    let response = request
+        .configure_transport(|transport| transport.redirect(Policy::none()))
         .retry(3, Backoff::exponential(500.milliseconds()))
         .retry_when(move |error, _attempt| retryable(error, idempotent))
         .total_timeout(1.minute())
-        .send()
+        .stream()
         .await
-        .map_err(|error| failure(provider, error))
+        .map_err(|error| failure(provider, error, secret.as_deref()))?;
+
+    let (status, headers) = (response.status().as_u16(), response.headers().clone());
+    let mut body = Vec::new();
+    let mut chunks = response.chunks();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|error| failure(provider, error, secret.as_deref()))?;
+        if body.len() + chunk.len() > MAX_BODY || started.elapsed() > MAX_TIME {
+            return Err(unreadable(provider, status, "is too large, or too slow"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Answer {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// Send the request and read its JSON.
@@ -33,47 +86,85 @@ pub(crate) async fn json<T: DeserializeOwned>(
     provider: &str,
     request: PendingRequest,
 ) -> Result<T> {
-    let response = send(provider, request).await?;
-    decode(provider, &response)
+    decode(provider, &send(provider, request).await?)
 }
 
-#[cfg(any(feature = "github", feature = "bitbucket"))]
-/// Send a request for an access token and read its JSON. An answer that can't be read fails
-/// without its body, which holds the token, so the token stays out of errors and logs.
-pub(crate) async fn token<T: DeserializeOwned>(
-    provider: &str,
-    request: PendingRequest,
-) -> Result<T> {
-    let response = send(provider, request).await?;
-    response.json().map_err(|_| Error::Api {
+/// An answer that can't be read fails without its body, which may hold a token, so what's in it
+/// stays out of errors, logs and the audit log.
+pub(crate) fn decode<T: DeserializeOwned>(provider: &str, answer: &Answer) -> Result<T> {
+    serde_json::from_slice(&answer.body)
+        .map_err(|_| unreadable(provider, answer.status, "can't be read"))
+}
+
+fn unreadable(provider: &str, status: u16, why: &str) -> Error {
+    Error::Api {
         provider: provider.to_owned(),
-        status: response.status().as_u16(),
-        message: "its access token's answer can't be read".to_owned(),
-    })
+        status,
+        message: format!("its answer {why}"),
+    }
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(provider: &str, response: &Response) -> Result<T> {
-    response.json().map_err(|source| Error::Http {
+/// Follows a list's pages, on the list's own host and only so many: the host says where the next
+/// one is, and the request for it carries the token.
+pub(crate) struct Pager {
+    provider: &'static str,
+    origin: Url,
+    started: Instant,
+    left: usize,
+}
+
+impl Pager {
+    pub(crate) fn new(provider: &'static str, first: &PendingRequest) -> Result<Self> {
+        Ok(Self {
+            provider,
+            origin: url(provider, first)?,
+            started: Instant::now(),
+            left: MAX_PAGES,
+        })
+    }
+
+    /// The request for the next page, unless it leaves the host or there are too many.
+    pub(crate) fn follow(&mut self, next: PendingRequest) -> Result<PendingRequest> {
+        self.left -= 1;
+        if self.left == 0 || self.started.elapsed() > MAX_TIME {
+            return Err(Error::Invalid(format!(
+                "{}'s list has no end in sight, so it wasn't read",
+                self.provider
+            )));
+        }
+        if url(self.provider, &next)?.origin() != self.origin.origin() {
+            return Err(Error::Invalid(format!(
+                "{}'s next page is on another host, so the token wasn't sent there: check the host's URL, and the external URL it's set up with",
+                self.provider
+            )));
+        }
+        Ok(next)
+    }
+}
+
+fn url(provider: &str, request: &PendingRequest) -> Result<Url> {
+    request.url().map_err(|source| Error::Http {
         provider: provider.to_owned(),
         source,
     })
 }
 
 #[cfg(any(feature = "github", feature = "gitlab"))]
-/// Every page of a list. `next` builds the request for the page after a page's response, as from
+/// Every page of a list. `next` builds the request for the page after a page's answer, as from
 /// its `Link` header, or `None` after the last.
 pub(crate) async fn pages<T: DeserializeOwned>(
-    provider: &str,
+    provider: &'static str,
     first: PendingRequest,
-    next: impl Fn(&Response) -> Option<PendingRequest>,
+    next: impl Fn(&Answer) -> Option<PendingRequest>,
 ) -> Result<Vec<T>> {
+    let mut pager = Pager::new(provider, &first)?;
     let mut items = Vec::new();
     let mut request = first;
     loop {
-        let response = send(provider, request).await?;
-        items.extend(decode::<Vec<T>>(provider, &response)?);
-        match next(&response) {
-            Some(after) => request = after,
+        let answer = send(provider, request).await?;
+        items.extend(decode::<Vec<T>>(provider, &answer)?);
+        match next(&answer) {
+            Some(after) => request = pager.follow(after)?,
             None => return Ok(items),
         }
     }
@@ -81,7 +172,7 @@ pub(crate) async fn pages<T: DeserializeOwned>(
 
 #[cfg(any(feature = "github", feature = "gitlab"))]
 /// The `rel="next"` URL of a `Link` header.
-pub(crate) fn next_link(response: &Response) -> Option<String> {
+pub(crate) fn next_link(response: &Answer) -> Option<String> {
     next_in(response.header("link")?)
 }
 
@@ -102,7 +193,7 @@ fn next_in(header: &str) -> Option<String> {
 }
 
 /// The receipt of a change: the provider's request ID, and the ID of what it created.
-pub(crate) fn receipt(response: &Response, id: Option<String>) -> Receipt {
+pub(crate) fn receipt(response: &Answer, id: Option<String>) -> Receipt {
     Receipt {
         request_id: request_id(response),
         id,
@@ -110,18 +201,20 @@ pub(crate) fn receipt(response: &Response, id: Option<String>) -> Receipt {
 }
 
 /// The provider's ID for the request: GitHub's `X-GitHub-Request-Id`, or `X-Request-Id`.
-pub(crate) fn request_id(response: &Response) -> Option<String> {
+pub(crate) fn request_id(response: &Answer) -> Option<String> {
     response
         .header("x-github-request-id")
         .or_else(|| response.header("x-request-id"))
         .map(str::to_owned)
 }
 
-/// A JSON string, or any other JSON value as it's written, such as an ID.
+/// A JSON string, any other JSON value as it's written, such as an ID, or nothing for `null`.
 pub(crate) fn text(value: &Value) -> String {
-    value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_owned)
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// A secret as `Debug` shows it: whether it's set, never what it is.
@@ -144,13 +237,33 @@ pub(crate) fn without_nulls(mut body: Value) -> Value {
     body
 }
 
-/// Removing what's already gone isn't an error: a `404` becomes an empty receipt.
-pub(crate) fn gone(result: Result<Response>) -> Result<Receipt> {
+/// Removing what's already gone isn't an error. But a host answers `404` for what the
+/// credentials can't see too, so `left` lists what's there, which fails if they can't, and says
+/// whether what was to go is in it.
+pub(crate) async fn gone(
+    result: Result<Answer>,
+    left: impl Future<Output = Result<bool>>,
+) -> Result<Receipt> {
     match result {
         Ok(response) => Ok(receipt(&response, None)),
-        Err(error) if error.is_status(404) => Ok(Receipt::default()),
+        Err(error) if error.is_status(404) => {
+            if left.await? {
+                Err(error)
+            } else {
+                Ok(Receipt::default())
+            }
+        }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(any(feature = "github", feature = "gitlab"))]
+/// The host's numeric ID for something, which a rename doesn't change.
+pub(crate) fn id(provider: &str, value: &Value) -> Result<String> {
+    value["id"]
+        .as_i64()
+        .map(|id| id.to_string())
+        .ok_or_else(|| unreadable(provider, 200, "has no ID"))
 }
 
 #[cfg(feature = "github")]
@@ -172,7 +285,7 @@ fn retryable(error: &client::Error, idempotent: bool) -> bool {
     }
 }
 
-fn failure(provider: &str, error: client::Error) -> Error {
+fn failure(provider: &str, error: client::Error, secret: Option<&str>) -> Error {
     let Some(response) = error.response() else {
         return Error::Http {
             provider: provider.to_owned(),
@@ -190,7 +303,12 @@ fn failure(provider: &str, error: client::Error) -> Error {
         };
     }
 
-    let (provider, message) = (provider.to_owned(), message(response));
+    let mut message = message(response);
+    if let Some(secret) = secret {
+        // A host, or a proxy in front of it, may repeat the request's headers...
+        message = message.replace(secret, "[redacted]");
+    }
+    let (provider, message) = (provider.to_owned(), plain(&message, 500));
     match status {
         401 => Error::Unauthorized { provider, message },
         403 => Error::Forbidden { provider, message },
@@ -207,7 +325,7 @@ fn failure(provider: &str, error: client::Error) -> Error {
 
 /// When a rate limit resets: GitHub's `X-RateLimit-Reset` or GitLab's `RateLimit-Reset`, in Unix
 /// seconds, or `Retry-After` seconds from now.
-fn reset_at(response: &Response) -> Option<Timestamp> {
+fn reset_at(response: &client::Response) -> Option<Timestamp> {
     let header = |name| response.header(name)?.trim().parse::<i64>().ok();
     if let Some(second) = header("x-ratelimit-reset").or_else(|| header("ratelimit-reset")) {
         return Timestamp::from_second(second).ok();
@@ -221,7 +339,7 @@ fn reset_at(response: &Response) -> Option<Timestamp> {
 
 /// What the provider said went wrong: GitHub's and GitLab's `message`, GitLab's `error`, or
 /// Bitbucket's `error.message`, else the start of the body.
-fn message(response: &Response) -> String {
+fn message(response: &client::Response) -> String {
     let text = response.text();
     let Ok(body) = serde_json::from_str::<Value>(&text) else {
         return text.chars().take(200).collect();

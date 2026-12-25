@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use laravel::time::ToSpan;
 use serde::Serialize;
 
-use crate::grants::{Status, Target, covers, held, now};
-use crate::{Grant, Jit, Subject};
+use crate::grants::{Status, covers, held_now, key, now};
+use crate::{Grant, Jit};
 
 /// A stored grant that the provider disagrees with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -26,8 +26,8 @@ impl Jit {
     ///
     /// # Errors
     ///
-    /// Fails when the database can't be read, or a registered provider can't be asked. A grant
-    /// whose connection can't be asked is listed as drift, with why.
+    /// Fails when the database can't be read. A grant whose provider can't be asked is listed as
+    /// drift, with why, so one that's in trouble doesn't hide the others.
     pub async fn reconcile(&self) -> laravel::Result<Vec<Drift>> {
         let since = now().checked_sub(24.hours())?;
         let live = self.grants(&[Status::Applying, Status::Active]).await?;
@@ -58,13 +58,12 @@ impl Jit {
                 let provider = self
                     .provider_for(&grant.provider, grant.connection.as_deref())
                     .await?;
-                let actual = held(&*provider, &grant).await?;
+                let actual = held_now(&*provider, &grant).await?;
                 Ok::<_, crate::Error>((provider, actual))
             };
             let (provider, actual) = match asked.await {
                 Ok(answer) => answer,
-                // One connection's trouble doesn't hide the others' drift...
-                Err(error) if grant.connection.is_some() => {
+                Err(error) => {
                     drift.push(Drift {
                         expected: if grant.status == Status::Active {
                             grant.access()
@@ -76,7 +75,6 @@ impl Jit {
                     });
                     continue;
                 }
-                Err(error) => return Err(error.into()),
             };
             let (expected, matches) = if grant.status == Status::Active {
                 let matches = actual.as_deref().is_some_and(|actual| {
@@ -99,14 +97,4 @@ impl Jit {
         }
         Ok(drift)
     }
-}
-
-fn key(grant: &Grant) -> (String, Option<String>, String, Target, Subject) {
-    (
-        grant.provider.clone(),
-        grant.connection.clone(),
-        grant.org.clone(),
-        grant.target.clone(),
-        grant.subject.clone(),
-    )
 }

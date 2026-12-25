@@ -908,7 +908,10 @@ fn fake_github(
             ("GET", "/orgs/acme/members?per_page=100") => json!([]),
             ("GET", "/user") => json!({ "login": token_of }),
             ("GET", "/orgs/acme/memberships/octocat") => json!({ "state": "active", "role": role }),
-            ("GET", "/users/octocat") => json!({ "id": 583231, "login": "octocat" }),
+            ("GET", "/users/octocat" | "/user/583231") => {
+                json!({ "id": 583231, "login": "octocat" })
+            }
+            ("GET", "/repos/acme/api") => json!({ "id": 1, "name": "api" }),
             ("POST", "/orgs/acme/invitations") => {
                 return client::response().status(422).json(json!({
                     "message": "Validation Failed",
@@ -1009,9 +1012,12 @@ async fn the_repository_tests_grant_a_level_above_what_they_cant_take_away() {
             assert_eq!(found, level.clone().map(|level| (held.clone(), level)));
             granted_and_revoked(&host, &app).await.unwrap();
             // The earlier run's direct admin went first, through the fake...
+            let first = sent(&http)
+                .into_iter()
+                .find(|route| !route.starts_with("GET "));
             assert_eq!(
-                sent(&http)[0],
-                "DELETE /repos/acme/api/collaborators/octocat"
+                first.as_deref(),
+                Some("DELETE /repos/acme/api/collaborators/octocat")
             );
         })
         .await;

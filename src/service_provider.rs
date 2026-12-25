@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+#[cfg(feature = "database")]
+use laravel::config::cache::DatabaseStore;
 use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
@@ -161,6 +163,13 @@ impl JitServiceProvider {
 impl ServiceProvider for JitServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
+        #[cfg(feature = "database")]
+        config.cache.add_store(
+            crate::grants::LOCKS,
+            DatabaseStore::new()
+                .table("jit_locks")
+                .lock_table("jit_locks"),
+        );
     }
 
     fn register(&self, app: &mut Registrar) {

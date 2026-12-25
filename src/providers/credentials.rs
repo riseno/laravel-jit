@@ -100,13 +100,14 @@ impl Credentials {
                     ));
                 }
                 // Without one, the installation is looked up by whichever organization is named.
-                if config
-                    .app_installation_id
-                    .as_deref()
-                    .is_some_and(|id| id.trim().is_empty())
+                if config.app_private_key.is_some()
+                    && config
+                        .app_installation_id
+                        .as_deref()
+                        .is_none_or(|id| id.trim().is_empty())
                 {
                     return Err(crate::Error::Invalid(
-                        "the GitHub App's installation ID is blank: pass the tenant's installation"
+                        "the GitHub App's installation ID is missing or blank: pass the tenant's installation"
                             .to_owned(),
                     ));
                 }

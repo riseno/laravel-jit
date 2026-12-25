@@ -45,7 +45,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-sqlite"] }
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 # Captures every span and log line, in laravel-rust's dependency tree already.
 tracing-subscriber = "0.3"
 

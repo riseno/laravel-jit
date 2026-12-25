@@ -234,9 +234,15 @@ pub struct Grant {
     pub provider: String,
     /// The connection whose credentials it goes through, or `None` for the registered provider.
     pub connection: Option<String>,
+    /// The host it's on, as [`Provider::host`](crate::Provider::host) says.
+    pub host: String,
     pub org: String,
     pub target: Target,
+    /// The host's lasting ID for the target, which finds it again once it's renamed.
+    pub target_id: Option<String>,
     pub subject: Subject,
+    /// The host's lasting ID for the subject.
+    pub subject_id: Option<String>,
     pub permission: Permission,
     pub status: Status,
     pub reason: String,
@@ -244,13 +250,16 @@ pub struct Grant {
     pub approver: Option<String>,
     /// The subject's direct access to the target before the grant, or before the other active
     /// grants of theirs there when it applied: the permission or team role that ending the last
-    /// of them puts back. `None` when they had none, so ending it removes theirs.
+    /// of them puts back, or as much of it as was left by then. `None` when they had none, so
+    /// ending it removes theirs.
     pub prior: Option<String>,
     /// Whether the subject already had what the grant gives before any grant there, so applying
     /// and ending it leave the provider alone.
     pub preexisting: bool,
     pub dry_run: bool,
     pub expires_at: Timestamp,
+    /// When it was applied, or while it's `applying`, when the provider was asked to: from then on
+    /// there may be access to end.
     pub applied_at: Option<Timestamp>,
     pub ended_at: Option<Timestamp>,
     /// How many times ending it has failed, which the next expiry run tries again.
@@ -276,11 +285,14 @@ pub(crate) struct GrantRow {
     id: i64,
     provider: String,
     connection: Option<String>,
+    host: String,
     org: String,
     target_type: String,
     target: String,
+    target_id: Option<String>,
     subject_type: String,
     subject: String,
+    subject_id: Option<String>,
     permission: String,
     status: String,
     reason: String,
@@ -304,15 +316,18 @@ impl From<GrantRow> for Grant {
             id: row.id,
             provider: row.provider,
             connection: row.connection,
+            host: row.host,
             org: row.org,
             target: match row.target_type.as_str() {
                 "team" => Target::Team(row.target),
                 _ => Target::Repo(row.target),
             },
+            target_id: row.target_id,
             subject: match row.subject_type.as_str() {
                 "team" => Subject::Team(row.subject),
                 _ => Subject::User(row.subject),
             },
+            subject_id: row.subject_id,
             permission: row.permission.into(),
             status: Status::parse(&row.status).unwrap_or(Status::Failed),
             reason: row.reason,

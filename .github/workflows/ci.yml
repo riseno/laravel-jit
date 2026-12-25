@@ -38,3 +38,43 @@ jobs:
       - run: cargo doc --no-deps --features laravel/database-sqlite
         env:
           RUSTDOCFLAGS: -D warnings
+
+  # Servers race for a grant through the database, and PostgreSQL and MySQL refuse text that
+  # SQLite takes, so the suite runs on them too. Some tests create databases of their own.
+  databases:
+    name: tests on ${{ matrix.database }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: postgres
+            image: postgres:16
+            url: postgres://postgres:password@127.0.0.1:5432/jit
+            options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+          - database: mysql
+            image: mysql:8.4
+            url: mysql://root:password@127.0.0.1:3306/jit
+            options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ppassword" --health-interval 5s --health-timeout 5s --health-retries 30
+    services:
+      database:
+        image: ${{ matrix.image }}
+        # Each image reads its own variables and ignores the other's.
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: jit
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: jit
+        ports:
+          - 5432:5432
+          - 3306:3306
+        options: ${{ matrix.options }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.database }}
+      - run: cargo test --features laravel/database-${{ matrix.database }} --lib --tests
+        env:
+          TEST_DATABASE_URL: ${{ matrix.url }}

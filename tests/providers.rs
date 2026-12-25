@@ -397,7 +397,7 @@ async fn an_apps_key_jwt_and_tokens_stay_out_of_every_span_and_log_line() {
         // Both unreadable answers failed, without their bodies...
         let unreadable = seen
             .iter()
-            .filter(|line| line.contains("its access token's answer can't be read"))
+            .filter(|line| line.contains("its answer can't be read"))
             .count();
         assert_eq!(unreadable, 2, "{seen:#?}");
         let jwts: Vec<String> = http

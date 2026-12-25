@@ -198,6 +198,10 @@ async fn teams_and_their_members(_app: Application) {
                 ])),
             ),
             (
+                "GET /orgs/acme/memberships/octocat",
+                ok(json!({ "role": "member", "state": "active" })),
+            ),
+            (
                 "PUT /orgs/acme/teams/oncall/memberships/octocat",
                 ok(json!({ "role": "maintainer", "state": "active" })),
             ),
@@ -345,6 +349,7 @@ async fn repository_access(_app: Application) {
             ),
             ("PUT /orgs/acme/teams/oncall/repos/acme/api", status(204)),
             ("DELETE /orgs/acme/teams/oncall/repos/acme/api", status(404)),
+            ("DELETE /orgs/acme/teams/sre/repos/acme/api", status(404)),
             ("DELETE /repos/acme/api/collaborators/outsider", status(204)),
             (
                 "GET /repos/acme/api/invitations?per_page=100",
@@ -423,13 +428,19 @@ async fn repository_access(_app: Application) {
         )),
         json!({ "permission": "maintain" })
     );
-    // Removing what's gone isn't an error...
-    github
+    // A `404` for what's still listed is about the credentials, not the access...
+    let hidden = github
         .revoke_repo("acme", "api", &Subject::Team("oncall".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(hidden, Error::NotFound { .. }), "{hidden:?}");
+    // ...and removing what's gone isn't an error.
+    github
+        .revoke_repo("acme", "api", &Subject::Team("sre".into()))
         .await
         .unwrap();
 
-    // ...and removing a user withdraws the invitation they didn't accept, and only theirs.
+    // Removing a user withdraws the invitation they didn't accept, and only theirs.
     github.revoke_repo("acme", "api", &outsider).await.unwrap();
     let deleted: Vec<String> = sent(&http)
         .into_iter()
@@ -660,6 +671,14 @@ async fn a_broken_app_key_fails_its_calls() {
 #[laravel::test(app = common::create)]
 async fn a_hotfix_grant_gives_write_access(app: Application) {
     let http = client::fake()
+        .with(
+            "api.github.com/user*/*",
+            json!({ "id": 1, "login": "octocat" }),
+        )
+        .with(
+            "api.github.com/repos/acme/api",
+            json!({ "id": 2, "name": "api" }),
+        )
         .with("api.github.com/repos/acme/api/collaborators?*", json!([]))
         .with("api.github.com/repos/acme/api/teams?*", json!([]))
         .with("api.github.com/repos/acme/api/collaborators/octocat", 204)
@@ -694,20 +713,27 @@ async fn moderate_ranks_between_triage_and_write(app: Application) {
     assert!(!github.covers(&Permission::Triage, &moderate));
     assert!(!github.covers(&Permission::Native("security-manager".into()), &moderate));
 
-    let http = client::fake().with(
-        "*",
-        routes(&[
-            (
-                "GET /repos/acme/api/collaborators?affiliation=direct&per_page=100",
-                ok(json!([
-                    { "login": "pusher", "role_name": "write" },
-                    { "login": "triager", "role_name": "triage" },
-                ])),
-            ),
-            ("GET /repos/acme/api/teams?per_page=100", ok(json!([]))),
-            ("PUT /repos/acme/api/collaborators/triager", status(204)),
-        ]),
-    );
+    let direct = |triager: &str| {
+        ok(json!([
+            { "login": "pusher", "role_name": "write" },
+            { "login": "triager", "role_name": triager },
+        ]))
+    };
+    let http = client::fake()
+        .with(
+            "api.github.com/repos/acme/api/collaborators?*",
+            client::sequence()
+                .push(direct("triage"))
+                .push(direct("triage"))
+                .push(direct("moderate")),
+        )
+        .with(
+            "*",
+            routes(&[
+                ("GET /repos/acme/api/teams?per_page=100", ok(json!([]))),
+                ("PUT /repos/acme/api/collaborators/triager", status(204)),
+            ]),
+        );
     let jit = app.resolve::<Jit>().await;
     let request = |user: &str| {
         GrantRequest::new("github", "acme")
@@ -735,5 +761,9 @@ async fn moderate_ranks_between_triage_and_write(app: Application) {
         )),
         json!({ "permission": "triage" })
     );
-    assert!(!sent(&http).iter().any(|route| route.contains("pusher")));
+    assert!(
+        !sent(&http)
+            .iter()
+            .any(|route| !route.starts_with("GET ") && route.contains("pusher"))
+    );
 }

@@ -10,4 +10,4 @@ Unreleased. The first release, for `laravel-rust` 0.5.0.
 - Time-limited grants with approvals, expiry by the scheduler, reconciling, an append-only audit log, events and `jit:*` commands, with the `database` feature.
 - `Jit::fake` for applications' tests.
 
-One migration set: `jit_grants` and `jit_audit`.
+One migration set: `jit_grants`, `jit_audit` and `jit_locks`.

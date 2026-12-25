@@ -9,6 +9,11 @@ use std::sync::{Arc, PoisonError, RwLock};
 use crate::Credentials;
 use crate::{Error, Invitation, Invitee, JitConfig, JitFake, Permission, Provider, Result};
 
+/// How many providers [`Jit::build`] keeps, so a tenant who changes a credential over and over
+/// can't fill the memory with them.
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+const MAX_BUILT: usize = 1000;
+
 /// The providers, by name, and just-in-time access through them. [`JitServiceProvider`]
 /// registers it in the container with the built-in providers its features enable, so handlers,
 /// commands and jobs take it as `Inject<Jit>`:
@@ -106,8 +111,10 @@ impl Jit {
             return Ok(Arc::clone(provider));
         }
         let provider = credentials.connect()?;
-        // ponytail: grows with every distinct credential until `forget`; an LRU bound if an app
-        // rotates thousands.
+        // ponytail: starts over when it's full, and tokens are issued again; an LRU if that's often.
+        if built.len() >= MAX_BUILT {
+            built.clear();
+        }
         built.insert(fingerprint, Arc::clone(&provider));
         Ok(provider)
     }
@@ -124,7 +131,16 @@ impl Jit {
 
     /// Answer every provider from memory from now on, in an application's tests: the registered
     /// ones, those [`build`](Self::build) returns, and grants. See [`JitFake`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when `APP_ENV` is `production`, where every grant would look given, and ended,
+    /// without the host being asked.
     pub fn fake(&self) -> JitFake {
+        assert!(
+            !laravel::config().app.env.is_production(),
+            "Jit::fake() is for tests, and APP_ENV is production"
+        );
         self.fake
             .write()
             .unwrap_or_else(PoisonError::into_inner)

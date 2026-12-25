@@ -8,6 +8,7 @@ The [README](../README.md) shows each task. The full signatures are in the [rust
 - [Credentials and permissions](#credentials-and-permissions)
 - [Capabilities](#capabilities)
 - [Permissions](#permissions)
+- [Writing a provider](#writing-a-provider)
 - [Errors](#errors)
 - [Commands](#commands)
 - [Configuration](#configuration)
@@ -25,9 +26,9 @@ Every provider shares this vocabulary:
 | Repository | Repository | Project, by path within the group | Repository slug, or `project:KEY` for a project's permissions |
 | User | Login | Username, or numeric user ID | Account ID, or `{UUID}` |
 
-Granting a permission a user or team already has isn't an error, and neither is removing access that's already gone. Lists follow every page, by the `Link` header, or GitLab's `X-Next-Page` when there's no link. A `429` or `503` with `Retry-After` is retried when the wait fits in the request's minute, and a dropped connection, `502` or `504` is retried for requests that can't change anything twice. A spent rate limit fails with `Error::RateLimited` and its reset time, from GitHub's `X-RateLimit-*` or GitLab's `RateLimit-*` headers. Other refusals fail with a typed error that says what went wrong: `Error::Unauthorized` for a `401`, `Forbidden` for a `403`, `NotFound` for a `404`, `Conflict` for a `409`, `Rejected` for a `422`, and `Api` with the status for the rest, each with the provider's message. `Error::is_status(code)` matches any of them.
+Granting a permission a user or team already has isn't an error, and neither is removing access that's already gone. A host answers `404` for what the credentials can't see too, so a removal that gets one reads the list, and fails unless the access is gone from it. Lists follow every page, by the `Link` header, or GitLab's `X-Next-Page` when there's no link, on the same host and up to 1,000 pages. An answer over 10 MB fails, and so does a redirect: set the host's final URL. A `429` or `503` with `Retry-After` is retried when the wait fits in the request's minute, and a dropped connection, `502` or `504` is retried for requests that can't change anything twice. A spent rate limit fails with `Error::RateLimited` and its reset time, from GitHub's `X-RateLimit-*` or GitLab's `RateLimit-*` headers. Other refusals fail with a typed error that says what went wrong: `Error::Unauthorized` for a `401`, `Forbidden` for a `403`, `NotFound` for a `404`, `Conflict` for a `409`, `Rejected` for a `422`, and `Api` with the status for the rest, each with the provider's message. `Error::is_status(code)` matches any of them.
 
-Tokens travel in `Authorization` headers, which Laravel's HTTP client redacts, and paths that carry an email address or a Bitbucket account ID are sent with `redact_url`. An access token's answer that can't be read, from a GitHub App's installation or a Bitbucket OAuth consumer, fails without quoting its body, so the token stays out of errors, logs and the audit log. A test captures every span and log line, at every level, through each provider's calls to check it.
+Tokens travel in `Authorization` headers, which Laravel's HTTP client redacts, and paths that carry an email address or a Bitbucket account ID are sent with `redact_url`. An answer that can't be read fails without quoting its body, and a token that a host repeats in an error is replaced, so tokens stay out of errors, logs and the audit log. A test captures every span and log line, at every level, through each provider's calls to check it.
 
 ## Credentials and permissions
 
@@ -54,7 +55,7 @@ A GitHub App signs a JSON Web Token with its private key and trades it for an in
 
 A classic token needs the `admin:org` and `repo` scopes. Inviting people and removing members takes an organization owner's token.
 
-A user outside the organization gets an invitation to the repository rather than access, which they have once they accept it. Removing a user also withdraws the repository invitations they haven't accepted. GitHub deletes a removed collaborator's private forks of the repository, so revoking access does too.
+Only a member of the organization can be added to a team: `add_team_member` refuses anyone else, as GitHub would invite them to the whole organization. A user outside the organization gets an invitation to the repository rather than access, which they have once they accept it. Removing a user also withdraws the repository invitations they haven't accepted. GitHub deletes a removed collaborator's private forks of the repository, so revoking access does too.
 
 ### GitLab
 
@@ -67,7 +68,7 @@ GITLAB_TOKEN=                   # a group, project or personal access token
 
 The token needs the `api` scope. A group access token with the Owner role covers the group, its subgroups and its projects. A personal access token acts with its user's roles: Owner of the group for invitations and members, and Maintainer of a project for its members and for sharing it with a group.
 
-An email address gets an invitation, which `cancel_invitation` withdraws by the address. A user GitLab knows joins at once. A team that a project is shared with is a group's full path, and sharing a project with a group again changes its level. Deleting a subgroup schedules it for deletion after GitLab's retention period.
+An email address gets an invitation, which `cancel_invitation` withdraws by the address. A user GitLab knows joins at once. A team that a project is shared with is a group's full path, such as `acme/backend`, as a bare `backend` is someone else's top-level group, and sharing a project with a group again changes its level. Deleting a subgroup schedules it for deletion after GitLab's retention period.
 
 ### Bitbucket Cloud
 
@@ -84,6 +85,8 @@ BITBUCKET_TOKEN=
 ```
 
 Bitbucket documents only API tokens, which replaced app passwords, for reading and changing permissions. Give the token `read:workspace:bitbucket`, `read:repository:bitbucket`, `admin:repository:bitbucket`, `write:permission:bitbucket` and `delete:permission:bitbucket`, and `admin:project:bitbucket` for project permissions. An OAuth consumer trades its key and secret for an hour's access token through the client credentials grant, and its schema lists the `repository:admin` and `project:admin` scopes, but the permission endpoints' own descriptions name only API tokens. Bitbucket doesn't let access tokens read or change permissions at all.
+
+`project:KEY` gives access to every repository in the project, now and later.
 
 API 2.0 has no endpoints to invite people, remove them from a workspace, or create groups and manage their members, so those operations fail with `Error::Unsupported`. A group can still be given access to a repository or a project.
 
@@ -144,6 +147,20 @@ Reading levels back gives the shared permission they map from, so GitLab's Repor
 
 A team grant makes its user a team maintainer for `Maintain` and `Admin`, and a member otherwise. On GitLab, a subgroup's member has Developer (30) and a maintainer Maintainer (40). Inviting with `Admin` makes a GitHub organization owner, and a GitLab invitation takes the role's access level.
 
+## Writing a provider
+
+What a `Provider` can say about its host, besides the operations. Each has a default.
+
+| Method | Says | Default |
+| --- | --- | --- |
+| `covers(held, wanted)` | Whether one permission gives all another does | The shared permissions' order |
+| `parse_permission(name)` | The permission a name means, so that approval rules see a shared one | The shared names, or `Native` |
+| `host()` | Which host it is, so that grants of the same access overlap | `name()` |
+| `identify(org, named)` | The lasting ID of a repository, team or subject | None, so names are used |
+| `current_name(org, named, id)` | What the host calls that ID now | The name it had |
+
+`Named` is a `Repo`, a `Team` or a `Subject`. A `RepoAccess` carries its subject's `id` when the host gives one, which is compared with `identify`'s.
+
 ## Errors
 
 Provider calls fail with `laravel_jit::Error`, whose message says what to do next. `?` turns it into `laravel::Error` with the status below.
@@ -191,7 +208,7 @@ Provider calls fail with `laravel_jit::Error`, whose message says what to do nex
 
 ## The fake
 
-`Jit::fake()` returns a `JitFake`. From then on `Jit::provider`, `Jit::build` and grants answer from memory, without checking credentials.
+`Jit::fake()` returns a `JitFake`. From then on `Jit::provider`, `Jit::build` and grants answer from memory, without checking credentials. It panics when `APP_ENV` is `production`.
 
 | Method | Does |
 | --- | --- |
