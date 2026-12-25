@@ -253,6 +253,9 @@ async fn a_server_that_dies_while_it_applies_a_grant_leaves_no_access() {
     cluster.travel(2);
     cluster
         .on(1, async |jit| {
+            // Twice, as the scheduler would: the cache's background prune can delete the dead
+            // server's lapsed lock while the first run takes it over, which skips the grant.
+            jit.expire().await.unwrap();
             jit.expire().await.unwrap();
             let grant = jit.find(1).await.unwrap().unwrap();
             assert_eq!(grant.status, Status::Expired);
