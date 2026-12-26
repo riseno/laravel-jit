@@ -277,7 +277,7 @@ It remembers repository access, team members, teams and invitations. `members` l
 | `github_reconcile_drift` | A grant whose access is removed through the provider, behind the grant's back, which `reconcile` reports as drift, and reports no more once the grant is revoked |
 | `github_invite_a_member` | An invitation to the second account by username, a member already, which gives no invitation, as `Invitation::id` says, and leaves none pending |
 
-Each team it creates is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when the test fails, children before their parents, along with leftovers from a run that crashed. It never removes anyone from an organization. Plain `cargo test` never builds it, and CI runs only its tests against a fake GitHub, of the setup checks, the levels it grants, its grants, invitations and teams.
+Each team it creates is named `jit-live-…`, and what a test creates or grants is removed afterwards, even when the test fails, children before their parents, along with leftovers from a run that crashed. It never removes anyone from an organization. Plain `cargo test` never builds it, and CI doesn't run it: `.github/workflows/live.yml` does, by hand.
 
 Set up accounts you can lose, never your real organization:
 

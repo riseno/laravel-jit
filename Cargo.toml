@@ -10,7 +10,6 @@ repository = "https://github.com/riseno/laravel-jit"
 homepage = "https://packages.atomesh.io/packages/laravel-jit"
 keywords = ["laravel", "access", "jit", "github", "gitlab"]
 categories = ["web-programming", "development-tools"]
-publish = false
 exclude = [".env", "*.sqlite*"]
 
 [package.metadata.docs.rs]

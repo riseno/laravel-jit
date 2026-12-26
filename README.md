@@ -34,13 +34,14 @@ let receipt = github.revoke_repo("acme", "api", &Subject::User("octocat".into())
 receipt.already;                                            // they had no access to take
 
 // Time-limited access, ended by the scheduler
-let grant = jit.grant(GrantRequest::new("github", "acme").repo("api").user("octocat")
+let request = GrantRequest::new("github", "acme").repo("api").user("octocat")
     .permission(Permission::Write).expires_in(2.hours())
-    .reason("INC-4521").requester("taylor@example.com")).await?;
-jit.approve(grant.id, &*user, &user.email, GrantPolicy::approve).await?;
+    .reason("INC-4521").requester("taylor@example.com");
+let grant = jit.grant(request.clone()).await?;
+jit.approve(grant.id, &approver, &approver.email, GrantPolicy::approve).await?; // approver: the signed-in user
 jit.revoke(grant.id, "taylor@example.com").await?;       // puts back what they had
 jit.revoke_and_remove(grant.id, "taylor@example.com").await?; // or removes it
-jit.grant(request.forever()).await?;                        // JIT_ALLOW_FOREVER=true
+jit.grant(request.clone().forever()).await?;           // JIT_ALLOW_FOREVER=true
 jit.reconcile().await?;                                     // where the hosts disagree
 jit.grant(request.connection("organization-42")).await?;    // with that tenant's credentials
 
@@ -647,6 +648,10 @@ cargo run --example jit-demo -- jit:capabilities
 - Approval endpoints: approving and denying are methods your application's routes call, with its own users and policy.
 - GitHub reports a collaborator's highest role from every source, so a collaborator who also has access through a team has that team's role recorded as their prior direct role, and it's what's put back.
 - Closing a grant by hand whose repository was deleted or moved to another organization: it's tried again every hour.
+- `Jit::grant` can still give a GitHub holder of `Maintain` a custom role whose base is lower. GitHub's role names don't say their base, so that grant lowers them until it ends. `check_not_lowering` refuses it for a direct change.
+- `Jit::forget` works per process: the other processes that built a provider for a tenant keep it until they restart.
+- Not tried against a real host yet: GitHub's `failed_invitations` and custom roles, GitLab's project invitations, custom roles and `rotate_token`, `find_user` through a group's enterprise users, and Bitbucket's workspace access token.
+- Under `laravel-rust` 0.5.0, a write outside a transaction can run twice after a dropped connection: a second `jit_grants` row, a repeated audit entry, `attempts` one higher. This isn't changed yet.
 
 ## License
 

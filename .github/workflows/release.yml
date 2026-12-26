@@ -29,7 +29,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   # crates.io trusts this workflow (Trusted Publishing), so the job gets a short-lived token instead
-  # of a stored secret. It fails while Cargo.toml says `publish = false`.
+  # of a stored secret.
   publish:
     needs: check
     runs-on: ubuntu-latest
