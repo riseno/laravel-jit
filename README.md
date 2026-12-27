@@ -2,7 +2,7 @@
 
 Git hosting access management and just-in-time access for [Laravel Rust](https://laravel.com/rust): GitHub, GitLab and Bitbucket Cloud providers, time-limited grants, approvals and an audit trail.
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.5.0.
+Requires Rust 1.99 or newer and `laravel-rust` 0.7.0. For `laravel-rust` 0.5, use `laravel-jit = "0.1"`.
 
 ## At a glance
 
@@ -67,7 +67,7 @@ Every method, permission, command and setting is in [docs/api.md](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-jit = "0.1"
+laravel-jit = "0.2"
 ```
 
 The default features are `github`, `gitlab`, `bitbucket` and `database`. `database` keeps grants and the audit log in the `jit_grants` and `jit_audit` tables, and needs the application's database driver, such as `laravel-rust`'s `database-postgres`. Without it, the providers work on their own.
@@ -264,7 +264,7 @@ Which host can do what, and who each finds by email, is in [docs/api.md](docs/ap
 An application with its own record of who has what, and its own scheduler, can use the providers alone. Leave out the `database` feature and there are no `jit_*` tables, migrations or scheduled task:
 
 ```toml
-laravel-jit = { version = "0.1", default-features = false, features = ["github", "gitlab", "bitbucket"] }
+laravel-jit = { version = "0.2", default-features = false, features = ["github", "gitlab", "bitbucket"] }
 ```
 
 `Jit::provider`, `Jit::build` and `Jit::fake` work as above. With the feature on, calling a provider still stores nothing and schedules nothing: only `Jit::grant` does. What grants do is then yours to do:
@@ -651,7 +651,7 @@ cargo run --example jit-demo -- jit:capabilities
 - `Jit::grant` can still give a GitHub holder of `Maintain` a custom role whose base is lower. GitHub's role names don't say their base, so that grant lowers them until it ends. `check_not_lowering` refuses it for a direct change.
 - `Jit::forget` works per process: the other processes that built a provider for a tenant keep it until they restart.
 - Not tried against a real host yet: GitHub's `failed_invitations` and custom roles, GitLab's project invitations, custom roles and `rotate_token`, `find_user` through a group's enterprise users, and Bitbucket's workspace access token.
-- Under `laravel-rust` 0.5.0, a write outside a transaction can run twice after a dropped connection: a second `jit_grants` row, a repeated audit entry, `attempts` one higher. This isn't changed yet.
+- Under `laravel-rust` 0.7.0, a write outside a transaction can run twice after a dropped connection: a second `jit_grants` row, a repeated audit entry, `attempts` one higher. This isn't changed yet.
 
 ## License
 

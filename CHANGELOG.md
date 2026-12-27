@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-27, for `laravel-rust` 0.7.0. laravel-jit 0.1.x stays on `laravel-rust` 0.5.
+
+- Supports `laravel-rust` 0.7.0 (`=0.7.0`). No API changes; nothing else was forced.
+- A write outside a transaction can still run twice after a dropped connection, as the README's "What isn't supported yet" says.
+
 ## 0.1.0
 
 Released on 2026-12-26, for `laravel-rust` 0.5.0.
