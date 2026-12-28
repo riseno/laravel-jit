@@ -40,6 +40,8 @@ ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Looks up a tenant's host, to connect only to an address that was checked.
+tokio = { version = "1", features = ["net"] }
 tracing = "0.1"
 
 [dev-dependencies]

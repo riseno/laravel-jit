@@ -157,7 +157,7 @@ pub async fn members(jit: Inject<Jit>, tenant: Tenant) -> laravel::Result<()> {
 - A private key passed here must be the PEM. A file path is read only from `GITHUB_APP_PRIVATE_KEY`.
 - The `Debug` output of each config shows `[redacted]` for every secret.
 - A GitHub App's installation ID isn't a secret, and your App's key works for every one of its installations. Don't take an ID from a tenant's form or the setup redirect alone: check that the person sees that installation, with GitHub's `GET /user/installations` and their own sign-in, or one tenant reaches another's organization.
-- `url` is where the secret is sent, and your server connects to it. Check any address a tenant gives you before you use it, and refuse one inside your own network. Requests never follow a redirect or a next page to another host.
+- `url` is where the secret is sent, and your server connects to it. A `url` that isn't the host's default must be https and public: an address inside your network is refused, and a name is checked by the same lookup each connection goes to, so it can't be repointed after the check (DNS rebinding). `JitServiceProvider::new().allow_local_hosts()` lifts this, for a self-managed host your application names itself, never one a tenant types in. Requests never follow a redirect or a next page to another host.
 - Bitbucket has replaced app passwords with API tokens, so there is no app password constructor.
 
 A grant goes through a tenant's credentials by naming its [connection](#grants-with-a-tenants-credentials).

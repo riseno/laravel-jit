@@ -36,6 +36,9 @@ pub struct Jit {
     #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
     built: Mutex<HashMap<[u8; 32], Arc<dyn Provider>>>,
     fake: RwLock<Option<JitFake>>,
+    /// Whether [`build`](Self::build) takes hosts on private networks.
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    pub(crate) local_hosts: bool,
     #[cfg(all(
         feature = "database",
         any(feature = "github", feature = "gitlab", feature = "bitbucket")
@@ -81,6 +84,13 @@ impl Jit {
     /// installation token is issued once and reused, and no two sets of credentials share one.
     /// Runtime credentials never fall back to the environment's.
     ///
+    /// A `url` other than the host's own default must be https and a public host. An address
+    /// inside the server's network is refused here. A name is looked up as each connection is
+    /// made, refused when any of its addresses isn't public, and the connection goes to an
+    /// address that was checked, without the environment's proxy.
+    /// [`JitServiceProvider::allow_local_hosts`](crate::JitServiceProvider::allow_local_hosts)
+    /// lifts this.
+    ///
     /// ```no_run
     /// # #[cfg(feature = "gitlab")]
     /// # fn example(jit: &laravel_jit::Jit, token: String) -> laravel_jit::Result<()> {
@@ -97,7 +107,8 @@ impl Jit {
     /// # Errors
     ///
     /// Fails with [`Error::NotConfigured`] or [`Error::Invalid`] when the credentials are
-    /// incomplete, or a GitHub App's key isn't an RSA private key in PEM.
+    /// incomplete, the `url` isn't https or is an address inside, or a GitHub App's key isn't an
+    /// RSA private key in PEM.
     #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
     pub fn build(&self, credentials: impl Into<Credentials>) -> Result<Arc<dyn Provider>> {
         let credentials = credentials.into();
@@ -110,7 +121,7 @@ impl Jit {
         if let Some(provider) = built.get(&fingerprint) {
             return Ok(Arc::clone(provider));
         }
-        let provider = credentials.connect()?;
+        let provider = credentials.connect(self.local_hosts)?;
         // ponytail: starts over when it's full, and tokens are issued again; an LRU if that's often.
         if built.len() >= MAX_BUILT {
             built.clear();

@@ -115,7 +115,7 @@ For `health`, the workspace, its repositories, its projects and its groups are e
 | `GitLabConfig::token(token)` | A group, project or personal access token | `https://gitlab.com` |
 | `BitbucketConfig::api_token(email, api_token)` | An Atlassian API token | `https://api.bitbucket.org/2.0` |
 
-Each takes `.url(..)`. Other ways to sign in, such as a GitHub token or a Bitbucket OAuth consumer, set the config's public fields, as in `GitHubConfig { token: Some(token), app_id: None, app_private_key: None, app_installation_id: None, url }`.
+Each takes `.url(..)`. One that isn't the default must be https with a public host, and its requests skip the environment's proxy, unless `JitServiceProvider::allow_local_hosts()` is set; the environment's own `GITHUB_API_URL`, `GITLAB_URL` and the like aren't checked. Other ways to sign in, such as a GitHub token or a Bitbucket OAuth consumer, set the config's public fields, as in `GitHubConfig { token: Some(token), app_id: None, app_private_key: None, app_installation_id: None, url }`.
 
 ### Grants through a connection
 
@@ -123,6 +123,7 @@ Each takes `.url(..)`. Other ways to sign in, such as a GitHub token or a Bitbuc
 | --- | --- |
 | `JitServiceProvider::connections_using(async \|name: String\| ..)` | Resolves a connection's name to its credentials, any of the above |
 | `GrantRequest::connection(name)` | Grants through them, kept as `Grant::connection` and `AuditEntry::connection` |
+| `JitServiceProvider::allow_local_hosts()` | Lets their `url` be on a private network, over http too |
 
 ## Capabilities
 

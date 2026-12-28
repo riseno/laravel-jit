@@ -84,8 +84,8 @@ impl Credentials {
         fingerprint
     }
 
-    /// The provider for these credentials.
-    pub(crate) fn connect(&self) -> Result<Arc<dyn Provider>> {
+    /// The provider for these credentials, which keeps to public hosts unless `local_hosts`.
+    pub(crate) fn connect(&self, local_hosts: bool) -> Result<Arc<dyn Provider>> {
         Ok(match self {
             #[cfg(feature = "github")]
             Self::GitHub(config) => {
@@ -111,20 +111,29 @@ impl Credentials {
                             .to_owned(),
                     ));
                 }
-                let provider = crate::GitHub::new(config);
+                let mut provider = crate::GitHub::new(config);
                 provider.check()?;
+                if !local_hosts {
+                    provider.require_public_host()?;
+                }
                 Arc::new(provider)
             }
             #[cfg(feature = "gitlab")]
             Self::GitLab(config) => {
-                let provider = crate::GitLab::new(config);
+                let mut provider = crate::GitLab::new(config);
                 provider.check()?;
+                if !local_hosts {
+                    provider.require_public_host()?;
+                }
                 Arc::new(provider)
             }
             #[cfg(feature = "bitbucket")]
             Self::Bitbucket(config) => {
-                let provider = crate::Bitbucket::new(config);
+                let mut provider = crate::Bitbucket::new(config);
                 provider.check()?;
+                if !local_hosts {
+                    provider.require_public_host()?;
+                }
                 Arc::new(provider)
             }
         })

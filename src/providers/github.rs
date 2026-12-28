@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::{self, Tokens};
+use crate::providers::guard;
 use crate::{
     CustomRole, Error, FailedList, Health, Invitation, InvitationStatus, Invitee, Member, Named,
     Operation, Page, Permission, Provider, Receipt, RepoAccess, Repository, Result, RolePermission,
@@ -99,6 +100,8 @@ impl fmt::Debug for GitHubConfig {
 /// login. A GitHub App signs a JSON Web Token with its private key and trades it for an
 /// installation token per organization, kept until a minute before it expires.
 pub struct GitHub {
+    /// Whether `url` came at runtime and isn't the default, so it must stay public.
+    public_only: bool,
     url: String,
     auth: Auth,
     tokens: Tokens,
@@ -146,6 +149,16 @@ impl GitHub {
         Operation::RolePermissions,
     ];
 
+    /// Keep to a public host from now on, unless `url` is GitHub's own: for credentials given at
+    /// runtime.
+    pub(crate) fn require_public_host(&mut self) -> Result<()> {
+        if self.url != "https://api.github.com" {
+            guard::check(&self.url)?;
+            self.public_only = true;
+        }
+        Ok(())
+    }
+
     /// Why the configured credentials can't be used, when they can't.
     pub(crate) fn check(&self) -> Result<()> {
         match &self.auth {
@@ -182,6 +195,7 @@ impl GitHub {
             url: config.url.trim_end_matches('/').to_owned(),
             auth,
             tokens: Tokens::default(),
+            public_only: false,
         }
     }
 
@@ -222,11 +236,12 @@ impl GitHub {
     }
 
     fn request(&self, token: &str, method: Method, path: &str) -> PendingRequest {
-        client::base_url(&self.url)
+        let request = client::base_url(&self.url)
             .request(method, path)
             .token(token)
             .accept("application/vnd.github+json")
-            .header("x-github-api-version", API_VERSION)
+            .header("x-github-api-version", API_VERSION);
+        guard::pin(request, self.public_only)
     }
 
     /// A request in `org` with these path parameters.

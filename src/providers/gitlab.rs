@@ -9,6 +9,7 @@ use laravel::time::civil::Date;
 use serde_json::{Value, json};
 
 use crate::http;
+use crate::providers::guard;
 use crate::{
     CustomRole, Error, Health, Invitation, Invitee, Member, Named, Operation, Page, Permission,
     Provider, Receipt, RepoAccess, Repository, Result, RolePermission, RolePermissions,
@@ -76,6 +77,8 @@ impl fmt::Debug for GitLabConfig {
 /// username, or a numeric user ID. A team that a repository is shared with is a group's full
 /// path.
 pub struct GitLab {
+    /// Whether `url` came at runtime and isn't the default, so it must stay public.
+    public_only: bool,
     url: String,
     token: Option<String>,
     /// Whether the token was rotated, or may have been: GitLab revokes the new one too when the
@@ -120,6 +123,16 @@ impl GitLab {
         Operation::RotateToken,
     ];
 
+    /// Keep to a public host from now on, unless `url` is GitLab's own: for credentials given at
+    /// runtime.
+    pub(crate) fn require_public_host(&mut self) -> Result<()> {
+        if self.url != "https://gitlab.com/api/v4" {
+            guard::check(&self.url)?;
+            self.public_only = true;
+        }
+        Ok(())
+    }
+
     /// Why the configured credentials can't be used, when they can't.
     pub(crate) fn check(&self) -> Result<()> {
         self.request(Method::GET, "").map(drop)
@@ -132,6 +145,7 @@ impl GitLab {
             url: format!("{}/api/v4", config.url.trim_end_matches('/')),
             token: http::filled(&config.token),
             rotated: AtomicBool::new(false),
+            public_only: false,
         }
     }
 
@@ -205,10 +219,11 @@ impl GitLab {
             provider: NAME.to_owned(),
             missing: MISSING,
         })?;
-        Ok(client::base_url(&self.url)
+        let request = client::base_url(&self.url)
             .request(method, path)
             .token(token)
-            .accept_json())
+            .accept_json();
+        Ok(guard::pin(request, self.public_only))
     }
 
     fn api(

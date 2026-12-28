@@ -558,6 +558,11 @@ async fn a_shared_app_needs_the_tenants_installation(app: Application) {
 
 // A hostile host...
 
+/// The app for a host that the tests run on this machine.
+fn local_hosts() -> Application {
+    common::configure_with(JitServiceProvider::new().allow_local_hosts()).create()
+}
+
 /// A server that sends `answer` to every request, which it counts.
 fn server(answer: Vec<u8>) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -575,7 +580,7 @@ fn server(answer: Vec<u8>) -> (String, Arc<AtomicUsize>) {
     (url, requests)
 }
 
-#[laravel::test(app = common::create)]
+#[laravel::test(app = local_hosts)]
 async fn a_redirect_isnt_followed_into_the_network(app: Application) {
     let (inside, reached) =
         server(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]".to_vec());
@@ -594,7 +599,7 @@ async fn a_redirect_isnt_followed_into_the_network(app: Application) {
     assert_eq!(reached.load(Ordering::SeqCst), 0);
 }
 
-#[laravel::test(app = common::create)]
+#[laravel::test(app = local_hosts)]
 async fn an_answer_without_an_end_is_cut_off(app: Application) {
     let mut endless = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n[".to_vec();
     endless.resize(64 * 1024 * 1024, b' ');

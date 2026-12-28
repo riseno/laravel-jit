@@ -1,4 +1,6 @@
 #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+mod guard;
+#[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
 pub(crate) mod http;
 
 #[cfg(feature = "bitbucket")]

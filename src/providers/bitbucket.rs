@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::http::{self, Pager, Tokens};
+use crate::providers::guard;
 use crate::{
     Error, Health, Member, Named, Operation, Page, Permission, Project, Provider, Receipt,
     RepoAccess, Repository, Result, Subject, Team, TeamRole,
@@ -97,6 +98,8 @@ impl fmt::Debug for BitbucketConfig {
 /// operations are [unsupported](Error::Unsupported). Groups and their members are read and
 /// changed through API 1.0, which Atlassian keeps for them.
 pub struct Bitbucket {
+    /// Whether `url` came at runtime and isn't the default, so it must stay public.
+    public_only: bool,
     url: String,
     auth: Auth,
     tokens: Tokens,
@@ -127,6 +130,16 @@ impl Bitbucket {
         Operation::Projects,
     ];
 
+    /// Keep to a public host from now on, unless `url` is Bitbucket's own: for credentials given at
+    /// runtime.
+    pub(crate) fn require_public_host(&mut self) -> Result<()> {
+        if self.url != "https://api.bitbucket.org/2.0" {
+            guard::check(&self.url)?;
+            self.public_only = true;
+        }
+        Ok(())
+    }
+
     /// Why the configured credentials can't be used, when they can't.
     pub(crate) fn check(&self) -> Result<()> {
         match self.auth {
@@ -156,6 +169,7 @@ impl Bitbucket {
             url: config.url.trim_end_matches('/').to_owned(),
             auth,
             tokens: Tokens::default(),
+            public_only: false,
         }
     }
 
@@ -188,6 +202,7 @@ impl Bitbucket {
         let request = client::base_url(&self.url)
             .request(method, path)
             .accept_json();
+        let request = guard::pin(request, self.public_only);
         Ok(match &self.auth {
             Auth::Missing => {
                 return Err(Error::NotConfigured {

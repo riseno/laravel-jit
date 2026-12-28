@@ -32,6 +32,8 @@ pub struct JitServiceProvider {
         any(feature = "github", feature = "gitlab", feature = "bitbucket")
     ))]
     connections: Option<crate::grants::connections::Resolver>,
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    local_hosts: bool,
     #[cfg(feature = "database")]
     approval: Option<crate::grants::ApprovalRule>,
     #[cfg(feature = "database")]
@@ -81,6 +83,24 @@ impl JitServiceProvider {
             name.into(),
             Arc::new(move |config| Arc::new(factory(config)) as Arc<dyn Provider>),
         ));
+        self
+    }
+
+    /// Let [`Jit::build`](crate::Jit::build), and so grants through a connection, take a host on
+    /// a private network, over http or https: for a self-managed host the application itself
+    /// names, or one in development. Not for a URL a tenant types in, which could then lead the
+    /// server anywhere in its network. Providers configured from the environment are the
+    /// application's own, and need none of this:
+    ///
+    /// ```
+    /// use laravel_jit::JitServiceProvider;
+    ///
+    /// let provider = JitServiceProvider::new().allow_local_hosts();
+    /// ```
+    #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+    #[must_use]
+    pub fn allow_local_hosts(mut self) -> Self {
+        self.local_hosts = true;
         self
     }
 
@@ -187,6 +207,10 @@ impl ServiceProvider for JitServiceProvider {
         jit.extend("gitlab", crate::GitLab::new(config.section()));
         #[cfg(feature = "bitbucket")]
         jit.extend("bitbucket", crate::Bitbucket::new(config.section()));
+        #[cfg(any(feature = "github", feature = "gitlab", feature = "bitbucket"))]
+        {
+            jit.local_hosts = self.local_hosts;
+        }
         for (name, factory) in &self.providers {
             jit.insert(name.clone(), factory(config));
         }
