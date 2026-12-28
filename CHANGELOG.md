@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Released on 2026-12-28, for `laravel-rust` 0.7.0.
 
 ### Security
 

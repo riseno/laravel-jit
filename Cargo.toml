@@ -1,6 +1,6 @@
 [package]
 name = "laravel-jit"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Git hosting access management and just-in-time access for Laravel Rust: GitHub, GitLab and Bitbucket providers, time-limited grants, approvals and an audit trail."
