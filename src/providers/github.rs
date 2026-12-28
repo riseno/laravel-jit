@@ -149,12 +149,12 @@ impl GitHub {
         Operation::RolePermissions,
     ];
 
-    /// Keep to a public host from now on, unless `url` is GitHub's own: for credentials given at
-    /// runtime.
-    pub(crate) fn require_public_host(&mut self) -> Result<()> {
+    /// Check `url`, unless it's GitHub's own, and keep to a public host from now on unless
+    /// `local_hosts`: for credentials given at runtime.
+    pub(crate) fn guard_host(&mut self, local_hosts: bool) -> Result<()> {
         if self.url != "https://api.github.com" {
-            guard::check(&self.url)?;
-            self.public_only = true;
+            guard::check(&self.url, local_hosts)?;
+            self.public_only = !local_hosts;
         }
         Ok(())
     }
@@ -172,6 +172,9 @@ impl GitHub {
     }
 
     /// The provider the configuration describes. An App takes precedence over a token.
+    ///
+    /// `url` isn't checked: it's for hosts configured from the environment. For a tenant's, use
+    /// `Jit::build`.
     #[must_use]
     pub fn new(config: &GitHubConfig) -> Self {
         let auth = match (

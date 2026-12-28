@@ -123,7 +123,9 @@ Each takes `.url(..)`. One that isn't the default must be https with a public ho
 | --- | --- |
 | `JitServiceProvider::connections_using(async \|name: String\| ..)` | Resolves a connection's name to its credentials, any of the above |
 | `GrantRequest::connection(name)` | Grants through them, kept as `Grant::connection` and `AuditEntry::connection` |
-| `JitServiceProvider::allow_local_hosts()` | Lets their `url` be on a private network, over http too |
+| `JitServiceProvider::allow_local_hosts()` | Lets their `url` be on a private network, over http too. Off by default. Keep it off in production if any tenant can give a URL: it's for all of them |
+
+A `url` is judged by its address alone. Some that count as public still lead somewhere inside, such as Azure's wire server at `168.63.129.16`, another cloud's metadata service on a public address, or your server's or load balancer's own public address: block those with egress rules.
 
 ## Capabilities
 

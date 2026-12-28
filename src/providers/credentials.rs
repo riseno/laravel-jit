@@ -113,27 +113,21 @@ impl Credentials {
                 }
                 let mut provider = crate::GitHub::new(config);
                 provider.check()?;
-                if !local_hosts {
-                    provider.require_public_host()?;
-                }
+                provider.guard_host(local_hosts)?;
                 Arc::new(provider)
             }
             #[cfg(feature = "gitlab")]
             Self::GitLab(config) => {
                 let mut provider = crate::GitLab::new(config);
                 provider.check()?;
-                if !local_hosts {
-                    provider.require_public_host()?;
-                }
+                provider.guard_host(local_hosts)?;
                 Arc::new(provider)
             }
             #[cfg(feature = "bitbucket")]
             Self::Bitbucket(config) => {
                 let mut provider = crate::Bitbucket::new(config);
                 provider.check()?;
-                if !local_hosts {
-                    provider.require_public_host()?;
-                }
+                provider.guard_host(local_hosts)?;
                 Arc::new(provider)
             }
         })

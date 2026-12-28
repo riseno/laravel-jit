@@ -61,6 +61,13 @@ async fn a_tenants_url_cant_be_an_address_inside(app: Application) {
         "[fd00::1]",
         "[fe80::1]",
         "[::ffff:169.254.169.254]",
+        "[fec0::1]",
+        "[::ffff:0:127.0.0.1]",
+        "[3fff::1]",
+        "[2001:2::1]",
+        "[100::1]",
+        "[2001:10::1]",
+        "[5f00::1]",
     ] {
         for credentials in every_provider(&format!("https://{host}:{port}")) {
             let refused = jit.build(credentials);
@@ -103,6 +110,23 @@ async fn a_name_that_resolves_inside_is_never_connected_to(app: Application) {
 
 fn local_hosts() -> Application {
     common::configure_with(JitServiceProvider::new().allow_local_hosts()).create()
+}
+
+#[laravel::test(app = local_hosts)]
+async fn allowing_local_hosts_still_refuses_a_brace_or_a_user_name(app: Application) {
+    let jit = app.resolve::<Jit>().await;
+
+    for url in [
+        "https://{org}.tenant.test",
+        "http://user:password@localhost",
+        "https://user@git.tenant.test",
+        "git.tenant.test",
+    ] {
+        for credentials in every_provider(url) {
+            let refused = jit.build(credentials);
+            assert!(matches!(refused, Err(Error::Invalid(_))), "{url}");
+        }
+    }
 }
 
 #[laravel::test(app = local_hosts)]

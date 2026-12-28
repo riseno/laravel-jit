@@ -12,9 +12,10 @@ use laravel::http::client::reqwest::{Url, dns};
 
 use crate::{Error, Result};
 
-/// The URL, if requests may go to it: https, a host of its own, no user or password, and not an
-/// address inside. A name's addresses are checked as each connection resolves it, by [`pin`].
-pub(crate) fn check(url: &str) -> Result<()> {
+/// The URL, if requests may go to it: a host of its own and no user or password, and unless
+/// `local_hosts`, https and not an address inside. A name's addresses are checked as each
+/// connection resolves it, by [`pin`].
+pub(crate) fn check(url: &str, local_hosts: bool) -> Result<()> {
     let refused = |why: &str| Err(Error::Invalid(format!("the host's URL {why}")));
     // The HTTP client fills `{placeholders}` with a request's parameters, in the host too.
     if url.contains(['{', '}']) {
@@ -23,11 +24,14 @@ pub(crate) fn check(url: &str) -> Result<()> {
     let Ok(url) = Url::parse(url) else {
         return refused("isn't a URL");
     };
-    if url.scheme() != "https" {
-        return refused("isn't https");
-    }
     if !url.username().is_empty() || url.password().is_some() {
         return refused("has a user name or password in it");
+    }
+    if local_hosts {
+        return Ok(());
+    }
+    if url.scheme() != "https" {
+        return refused("isn't https");
     }
     let Some(host) = url.host_str() else {
         return refused("has no host");
@@ -47,13 +51,22 @@ pub(crate) fn pin(request: PendingRequest, public_only: bool) -> PendingRequest 
     if !public_only {
         return request;
     }
-    request.configure_transport(|transport| {
+    pin_to(request, |host: String| async move {
+        let addresses = tokio::net::lookup_host((host, 0)).await?;
+        Ok(addresses.collect())
+    })
+}
+
+/// [`pin`] with the lookup to use, which a test gives.
+fn pin_to<L, F>(request: PendingRequest, lookup: L) -> PendingRequest
+where
+    L: Fn(String) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+{
+    request.configure_transport(move |transport| {
         transport
             .no_proxy()
-            .dns_resolver(PublicOnly(|host: String| async move {
-                let addresses = tokio::net::lookup_host((host, 0)).await?;
-                Ok(addresses.collect())
-            }))
+            .dns_resolver(PublicOnly(lookup.clone()))
     })
 }
 
@@ -79,9 +92,9 @@ where
     }
 }
 
-/// Whether an address is on the public internet: not loopback, private, link-local (such as a
-/// cloud's metadata service at 169.254.169.254), shared, documentation, benchmarking, multicast,
-/// reserved or unspecified.
+/// Whether an address is on the public internet. IPv4: not loopback, private, link-local (such as
+/// a cloud's metadata service at 169.254.169.254), shared, documentation, benchmarking, multicast,
+/// reserved or unspecified. IPv6: global unicast only, or a public IPv4 address inside.
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -106,39 +119,42 @@ fn is_public(ip: IpAddr) -> bool {
         IpAddr::V6(ip) => {
             let segments = ip.segments();
             // An IPv4 address inside, which a gateway or the host's stack may reach for it, is
-            // that address: mapped (::ffff:0:0/96), compatible (::/96, with :: and ::1), NAT64's
-            // (64:ff9b::/96) or 6to4's (2002::/16).
+            // that address: mapped (::ffff:0:0/96), NAT64's (64:ff9b::/96) or 6to4's (2002::/16).
             let v4 = |high: u16, low: u16| {
                 let address = (u32::from(high) << 16) | u32::from(low);
                 is_public(IpAddr::V4(Ipv4Addr::from(address)))
             };
             match segments {
-                [0, 0, 0, 0, 0, 0 | 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
                     return v4(high, low);
                 }
                 [0x2002, high, low, ..] => return v4(high, low),
                 _ => {}
             }
-            let [first, second, third, ..] = segments;
-            !(ip.is_multicast()
-                // Unique local, fc00::/7, and link-local, fe80::/10.
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                // Teredo, 2001::/32, whose IPv4 address is hidden, and documentation, 2001:db8::/32.
-                || (first == 0x2001 && (second == 0 || second == 0x0db8))
-                // NAT64 for local use, 64:ff9b:1::/48.
-                || (first == 0x64 && second == 0xff9b && third == 1))
+            let [first, second, ..] = segments;
+            // Global unicast, 2000::/3, without what's in it that isn't: IETF protocol
+            // assignments, 2001::/23 (Teredo, which hides an IPv4 address, benchmarking and
+            // ORCHID among them), and documentation, 2001:db8::/32 and 3fff::/20.
+            (first & 0xe000) == 0x2000
+                && !(first == 0x2001 && (second < 0x200 || second == 0x0db8))
+                && !(first == 0x3fff && second < 0x1000)
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use dns::Resolve as _;
+    use laravel::http::client::{self, reqwest::Method};
+    use laravel::testing::prelude::*;
 
     use super::*;
+    use crate::providers::http;
 
     /// What the connection is given when a lookup answers `answers`.
     async fn resolved(answers: &[&str]) -> Option<Vec<SocketAddr>> {
@@ -186,6 +202,37 @@ mod tests {
         assert_eq!(resolved(&["8.8.8.8", "1.1.1.1"]).await.unwrap().len(), 2);
     }
 
+    #[tokio::test]
+    async fn a_name_that_rebinds_under_a_real_request_never_reaches_this_server() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counted = lookups.clone();
+        // Public the first time (global unicast that nothing answers), this server from then on.
+        let lookup = move |_| {
+            let ip: IpAddr = match counted.fetch_add(1, Ordering::SeqCst) {
+                0 => "2000::1".parse().unwrap(),
+                _ => Ipv4Addr::LOCALHOST.into(),
+            };
+            std::future::ready(Ok(vec![SocketAddr::new(ip, 0)]))
+        };
+        // The HTTP client is the application's.
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+        app.scope(async || {
+            let request = client::base_url(format!("https://rebind.tenant.test:{port}"))
+                .request(Method::GET, "/")
+                .configure_transport(|t| t.connect_timeout(Duration::from_millis(500)));
+            assert!(http::send("gitlab", pin_to(request, lookup)).await.is_err());
+        })
+        .await;
+        // Each try looked the name up once, and connected to nothing but what that lookup gave.
+        assert_eq!(lookups.load(Ordering::SeqCst), 3);
+        assert!(matches!(server.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
+
     #[test]
     fn only_public_addresses_count_as_public() {
         for ip in [
@@ -214,6 +261,15 @@ mod tests {
             "64:ff9b:1::a00:1",
             "2002:a9fe:a9fe::1",
             "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9b:1::808:808",
+            "::808:808",
+            "fec0::1",
+            "::ffff:0:127.0.0.1",
+            "3fff::1",
+            "2001:2::1",
+            "100::1",
+            "2001:10::1",
+            "5f00::1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} counted as public");
         }
@@ -221,6 +277,7 @@ mod tests {
             "8.8.8.8",
             "100.128.0.1",
             "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
             "::ffff:8.8.8.8",
             "64:ff9b::808:808",
             "2002:808:808::1",

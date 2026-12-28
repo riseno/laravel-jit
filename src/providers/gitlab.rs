@@ -123,12 +123,12 @@ impl GitLab {
         Operation::RotateToken,
     ];
 
-    /// Keep to a public host from now on, unless `url` is GitLab's own: for credentials given at
-    /// runtime.
-    pub(crate) fn require_public_host(&mut self) -> Result<()> {
+    /// Check `url`, unless it's GitLab's own, and keep to a public host from now on unless
+    /// `local_hosts`: for credentials given at runtime.
+    pub(crate) fn guard_host(&mut self, local_hosts: bool) -> Result<()> {
         if self.url != "https://gitlab.com/api/v4" {
-            guard::check(&self.url)?;
-            self.public_only = true;
+            guard::check(&self.url, local_hosts)?;
+            self.public_only = !local_hosts;
         }
         Ok(())
     }
@@ -139,6 +139,9 @@ impl GitLab {
     }
 
     /// The provider the configuration describes.
+    ///
+    /// `url` isn't checked: it's for hosts configured from the environment. For a tenant's, use
+    /// `Jit::build`.
     #[must_use]
     pub fn new(config: &GitLabConfig) -> Self {
         Self {

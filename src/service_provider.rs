@@ -89,7 +89,9 @@ impl JitServiceProvider {
     /// Let [`Jit::build`](crate::Jit::build), and so grants through a connection, take a host on
     /// a private network, over http or https: for a self-managed host the application itself
     /// names, or one in development. Not for a URL a tenant types in, which could then lead the
-    /// server anywhere in its network. Providers configured from the environment are the
+    /// server anywhere in its network. It's off by default: keep it off in production if any
+    /// tenant can give a URL, as it's for all of them. A brace or a user name in the URL is
+    /// refused either way. Providers configured from the environment are the
     /// application's own, and need none of this:
     ///
     /// ```
